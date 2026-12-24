@@ -1,0 +1,57 @@
+appId: ru.volna.player
+productName: Волна
+copyright: Copyright © 2026 Волна
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+fileAssociations:
+  - ext: flac
+    name: FLAC Audio
+    description: Аудиофайл без потерь FLAC
+    role: Viewer
+  - ext: mp3
+    name: MP3 Audio
+    description: Аудиофайл MP3
+    role: Viewer
+  - ext: wav
+    name: WAV Audio
+    description: Аудиофайл WAV
+    role: Viewer
+  - ext: ogg
+    name: OGG Audio
+    description: Аудиофайл OGG
+    role: Viewer
+  - ext: m4a
+    name: M4A Audio
+    description: Аудиофайл M4A
+    role: Viewer
+  - ext: aac
+    name: AAC Audio
+    description: Аудиофайл AAC
+    role: Viewer
+  - ext: opus
+    name: OPUS Audio
+    description: Аудиофайл OPUS
+    role: Viewer
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}.${ext}"
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Волна
+  uninstallDisplayName: Волна — аудиоплеер
+  language: "1049"
+  installerLanguages:
+    - ru_RU
+    - en_US
+  runAfterFinish: true

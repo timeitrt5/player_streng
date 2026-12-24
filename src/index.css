@@ -1,0 +1,362 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root {
+  --v-bg: #0C0D0F;
+  --v-surface: #121316;
+  --v-surface-panel: #121316;
+  --v-surface-alt: #17191D;
+  --v-text: #F2F3F5;
+  --v-text-muted: #8C92A0;
+  --v-accent: #F5C518;
+  --v-accent-hover: #FFD43B;
+  --v-accent-ink: #0C0D0F;
+  --v-border: #25272E;
+  --v-success: #4ADE80;
+  --v-hover: rgba(242, 243, 245, 0.06);
+  --v-active: rgba(242, 243, 245, 0.1);
+  --v-track-bg: rgba(242, 243, 245, 0.14);
+  --v-scroll: rgba(242, 243, 245, 0.14);
+  --v-scroll-hover: rgba(242, 243, 245, 0.26);
+
+  /* Style Studio design tokens */
+  --v-radius: 12px;
+  --v-radius-sm: 8px;
+  --v-radius-lg: 16px;
+  --v-font: "Manrope", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --v-cover-radius: 10px;
+  --v-glow: 0.28;
+  --v-glow-alpha: 12%;
+  --v-ui-scale: 100%;
+  --v-surface-blur: 0px;
+  --v-surface-shadow: none;
+}
+
+@layer base {
+  html {
+    font-size: var(--v-ui-scale, 100%);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--v-bg);
+    color: var(--v-text);
+    font-family: var(--v-font, var(--font-sans));
+    letter-spacing: 0.005em;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--v-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Global Background Atmosphere modes */
+:root[data-bg="glow"] main {
+  background-image: radial-gradient(
+    ellipse 70% 45% at 50% 0%,
+    color-mix(in srgb, var(--v-accent) var(--v-glow-alpha, 14%), transparent),
+    transparent 70%
+  );
+}
+
+:root[data-bg="aurora"] main {
+  background-image:
+    radial-gradient(
+      ellipse 55% 42% at 15% 0%,
+      color-mix(in srgb, var(--v-accent) var(--v-glow-alpha, 18%), transparent),
+      transparent 72%
+    ),
+    radial-gradient(
+      ellipse 50% 45% at 88% 12%,
+      color-mix(in srgb, var(--v-success) calc(var(--v-glow-alpha, 14%) * 0.75), transparent),
+      transparent 75%
+    );
+}
+
+:root[data-bg="grid"] main {
+  background-image:
+    linear-gradient(
+      to right,
+      color-mix(in srgb, var(--v-text) 5%, transparent) 1px,
+      transparent 1px
+    ),
+    linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--v-text) 5%, transparent) 1px,
+      transparent 1px
+    ),
+    radial-gradient(
+      ellipse 65% 40% at 50% 0%,
+      color-mix(in srgb, var(--v-accent) var(--v-glow-alpha, 12%), transparent),
+      transparent 70%
+    );
+  background-size: 36px 36px, 36px 36px, 100% 100%;
+}
+
+/* Global Surface Material modes */
+:root[data-surface="glass"] aside,
+:root[data-surface="glass"] header,
+:root[data-surface="glass"] footer {
+  background-color: var(--v-surface-panel) !important;
+  backdrop-filter: blur(var(--v-surface-blur, 14px));
+  -webkit-backdrop-filter: blur(var(--v-surface-blur, 14px));
+}
+
+:root[data-surface="elevated"] section {
+  box-shadow: var(--v-surface-shadow);
+}
+
+:root[data-surface="bordered"] section,
+:root[data-surface="bordered"] aside,
+:root[data-surface="bordered"] header,
+:root[data-surface="bordered"] footer {
+  border-color: color-mix(in srgb, var(--v-border) 85%, var(--v-text) 15%) !important;
+}
+
+:root[data-surface="flat"] section {
+  box-shadow: none;
+  border-color: transparent;
+}
+
+/* Global Radius Adaptation for common card/control containers */
+:root main .rounded-2xl {
+  border-radius: var(--v-radius-lg);
+}
+
+:root main .rounded-xl {
+  border-radius: var(--v-radius);
+}
+
+:root main .rounded-lg {
+  border-radius: var(--v-radius-sm);
+}
+
+/* Global Density Adaptation */
+:root[data-density="compact"] main {
+  line-height: 1.38;
+}
+
+:root[data-density="spacious"] main {
+  line-height: 1.62;
+}
+
+/* Adaptive scrollbars driven by theme variables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--v-scroll);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--v-scroll-hover);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Precision horizontal range slider (seek & volume) */
+input[type="range"].volna-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].volna-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+input[type="range"].volna-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: var(--v-accent);
+  margin-top: -4px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].volna-range:hover::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+input[type="range"].volna-range::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: transparent;
+}
+
+input[type="range"].volna-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: none;
+  border-radius: 9999px;
+  background: var(--v-accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+/* Vertical EQ fader */
+input[type="range"].eq-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 28px;
+  height: 180px;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].eq-slider::-webkit-slider-runnable-track {
+  width: 4px;
+  border-radius: 9999px;
+  background: var(--v-track-bg);
+}
+
+input[type="range"].eq-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--v-text);
+  margin-left: -7px;
+  border: 1px solid var(--v-bg);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: background-color 120ms ease, transform 120ms ease;
+}
+
+input[type="range"].eq-slider:hover::-webkit-slider-thumb,
+input[type="range"].eq-slider:active::-webkit-slider-thumb {
+  background: var(--v-accent);
+  transform: scale(1.08);
+}
+
+input[type="range"].eq-slider::-moz-range-track {
+  width: 4px;
+  border-radius: 9999px;
+  background: var(--v-track-bg);
+}
+
+input[type="range"].eq-slider::-moz-range-thumb {
+  width: 18px;
+  height: 10px;
+  border-radius: 3px;
+  background: var(--v-text);
+  border: 1px solid var(--v-bg);
+}
+
+/* Electron frameless titlebar drag region */
+.electron-drag {
+  -webkit-app-region: drag;
+}
+
+.electron-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Reusable hover helpers bound to adaptive theme variables */
+.v-hover-surface:hover {
+  background-color: var(--v-hover);
+}
+
+.v-hover-active:hover {
+  background-color: var(--v-active);
+}
+
+/* Real-time karaoke lyrics animation */
+.lyric-cover-aura {
+  box-shadow:
+    0 24px 55px rgba(0, 0, 0, 0.45),
+    0 0 calc(16px + var(--lyric-energy, 0) * 42px) color-mix(in srgb, var(--v-accent) calc(12% + var(--lyric-energy, 0) * 32%), transparent);
+  transform: scale(calc(1 + var(--lyric-energy, 0) * 0.028));
+  transition: transform 90ms ease-out, box-shadow 120ms ease-out;
+}
+
+.lyric-word {
+  display: inline-block;
+  margin-right: 0.25em;
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--v-accent) 0%,
+    var(--v-accent) calc(var(--w-fill, 0) * 100%),
+    color-mix(in srgb, var(--v-text) 34%, transparent) calc(var(--w-fill, 0) * 100% + 2%)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  transform: translateY(calc(var(--w-lift, 0) * -2px));
+  will-change: transform, background-image;
+}
+
+.lyric-word-done {
+  color: var(--v-accent);
+  background-image: none;
+  transform: translateY(0);
+}
+
+.lyric-active-line {
+  text-shadow: 0 0 calc(10px + var(--lyric-energy, 0) * 16px) color-mix(in srgb, var(--v-accent) calc(14% + var(--lyric-energy, 0) * 26%), transparent);
+}
+
+@keyframes lyric-bar-pulse {
+  0%, 100% {
+    transform: scaleY(0.35);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.lyric-eq-bar {
+  transform-origin: bottom;
+  animation: lyric-bar-pulse 0.9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

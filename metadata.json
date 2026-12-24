@@ -1,0 +1,6 @@
+{
+  "name": "Волна",
+  "description": "Аудиоплеер для Windows с поддержкой FLAC, 10-полосным эквалайзером, плейлистами, офлайн-кэшированием треков и текстами песен в реальном времени.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
