@@ -7,13 +7,13 @@ export const EQ_LABELS = ['32', '64', '125', '250', '500', '1 к', '2 к', '4 к
 export const BUILTIN_EQ_PRESETS: EqPreset[] = [
   {
     id: 'flat',
-    name: 'Плоский',
+    name: 'Ровный',
     gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     preamp: 0,
   },
   {
     id: 'bass-boost',
-    name: 'Глубокий бас',
+    name: 'Бас',
     gains: [5.5, 5, 3.5, 1.5, 0, 0, 0.5, 1, 1.5, 1],
     preamp: -1.5,
   },
@@ -72,5 +72,7 @@ export const DEFAULT_EQ_SETTINGS: EqSettings = {
   preamp: 0,
   gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   limiter: true,
+  normalize: false,
+  crossfadeSec: 0,
   activePresetId: 'flat',
 };

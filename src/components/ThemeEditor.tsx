@@ -1,10 +1,12 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   Disc3,
   Heart,
   Home,
+  Image,
+  Link2,
   Palette,
   Pause,
   Play,
@@ -12,13 +14,18 @@ import {
   Save,
   Search,
   Sliders,
+  Trash2,
+  Type,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  BG_ART_PRESETS,
+  BUILTIN_BG_ART,
   BUILTIN_STYLE_PRESETS,
   COVER_SHAPE_RADIUS,
   DEFAULT_STYLE_CONFIG,
+  FONT_OPTIONS,
   FONT_STACKS,
   getContrastInk,
   hexToRgba,
@@ -27,15 +34,63 @@ import {
   sanitizeStyleConfig,
   stylesEqual,
   type AppStyleConfig,
-  type StyleBackground,
+  type CustomFontEntry,
+  type StyleCategory,
   type StyleCoverShape,
   type StyleDensity,
-  type StyleFontId,
   type StylePreset,
   type StyleSurface,
   type ThemeColors,
 } from '../data/themes';
 import type { TranslationDict } from '../i18n/translations';
+import {
+  deleteCustomBackgroundBlob,
+  deleteFontBlob,
+  extractGoogleFontFamily,
+  getActiveUploadedBgObjectUrl,
+  injectGoogleFontStylesheet,
+  isAllowedGoogleFontUrl,
+  loadFontFaceFromBuffer,
+  removeGoogleFontStylesheet,
+  saveCustomBackgroundBlob,
+  saveFontBlob,
+  setActiveUploadedBgCss,
+} from '../utils/styleAssetsDb';
+
+export const CUSTOM_FONTS_STORAGE_KEY = 'volna_custom_fonts_v1';
+
+export function readCustomFonts(): CustomFontEntry[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_FONTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CustomFontEntry =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as CustomFontEntry).id === 'string' &&
+        typeof (item as CustomFontEntry).name === 'string' &&
+        typeof (item as CustomFontEntry).family === 'string' &&
+        ((item as CustomFontEntry).kind === 'file' || (item as CustomFontEntry).kind === 'google'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+type PresetCategoryFilter = 'all' | StyleCategory | 'custom';
+
+const PRESET_CATEGORIES: { id: PresetCategoryFilter; label: string }[] = [
+  { id: 'all', label: 'Все' },
+  { id: 'games', label: 'Игры' },
+  { id: 'players', label: 'Плееры' },
+  { id: 'classic', label: 'Классика' },
+  { id: 'custom', label: 'Мои' },
+];
+
+const MAX_FONT_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_BG_FILE_BYTES = 10 * 1024 * 1024;
 
 interface ThemeEditorProps {
   t: TranslationDict;
@@ -83,13 +138,38 @@ export function ThemeEditor({
   onNotify,
 }: ThemeEditorProps) {
   const [tab, setTab] = useState<EditorTab>('style');
+  const [presetCategory, setPresetCategory] = useState<PresetCategoryFilter>('all');
   const [saving, setSaving] = useState(false);
   const [styleName, setStyleName] = useState('');
   const [hexDrafts, setHexDrafts] = useState<Partial<Record<keyof ThemeColors, string>>>({});
   const [previewPlaying, setPreviewPlaying] = useState(true);
+  const [customFonts, setCustomFonts] = useState<CustomFontEntry[]>(() => readCustomFonts());
+  const [fontUrlInput, setFontUrlInput] = useState('');
+  const [fontNameInput, setFontNameInput] = useState('');
+  const [bgUrlInput, setBgUrlInput] = useState(() => style.bgImageUrl ?? '');
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const fontFileInputRef = useRef<HTMLInputElement | null>(null);
+  const bgFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setBgUrlInput(style.bgImageUrl ?? '');
+  }, [style.bgImageUrl]);
+
+  const persistCustomFonts = (next: CustomFontEntry[]) => {
+    setCustomFonts(next);
+    try {
+      localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
 
   const allPresets = [...BUILTIN_STYLE_PRESETS, ...customStyles];
+  const filteredPresets = allPresets.filter((preset) => {
+    if (presetCategory === 'all') return true;
+    if (presetCategory === 'custom') return Boolean(preset.isCustom);
+    return !preset.isCustom && (preset.category ?? 'classic') === presetCategory;
+  });
   const isDefault = stylesEqual(style, DEFAULT_STYLE_CONFIG);
   const colors = style.colors;
 
@@ -180,10 +260,160 @@ export function ThemeEditor({
     }
   };
 
+  const handleUploadFontFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/\.(ttf|otf|woff2?)$/i.test(file.name)) {
+      onNotify('Поддерживаются файлы .ttf, .otf, .woff и .woff2');
+      return;
+    }
+    if (file.size > MAX_FONT_FILE_BYTES) {
+      onNotify('Файл шрифта слишком большой (макс. 8 МБ)');
+      return;
+    }
+    const baseName = file.name.replace(/\.(ttf|otf|woff2?)$/i, '').replace(/[_-]+/g, ' ').trim();
+    const displayName = (fontNameInput.trim() || baseName || 'Custom Font').slice(0, 32);
+    const id = `cf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const family = `VolnaUser_${id}`;
+    try {
+      const buffer = await file.arrayBuffer();
+      await loadFontFaceFromBuffer(family, buffer);
+      await saveFontBlob(id, family, buffer);
+      const entry: CustomFontEntry = { id, name: displayName, family, kind: 'file' };
+      persistCustomFonts([...customFonts, entry]);
+      setFontNameInput('');
+      onChange({ ...style, customFontId: id, customFontFamily: family });
+      onNotify(`Шрифт «${displayName}» добавлен`);
+    } catch {
+      onNotify('Не удалось загрузить файл шрифта');
+    }
+  };
+
+  const handleAddGoogleFont = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = fontUrlInput.trim();
+    if (!isAllowedGoogleFontUrl(trimmed)) {
+      onNotify('Укажите корректную ссылку https://fonts.googleapis.com/css...');
+      return;
+    }
+    const extracted = extractGoogleFontFamily(trimmed);
+    const family = (extracted || fontNameInput.trim()).replace(/["']/g, '').trim();
+    if (!family) {
+      onNotify('Не удалось определить название шрифта из ссылки');
+      return;
+    }
+    const displayName = (fontNameInput.trim() || family).slice(0, 32);
+    const id = `gf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    injectGoogleFontStylesheet(id, trimmed);
+    const entry: CustomFontEntry = { id, name: displayName, family, kind: 'google', url: trimmed };
+    persistCustomFonts([...customFonts, entry]);
+    setFontUrlInput('');
+    setFontNameInput('');
+    onChange({ ...style, customFontId: id, customFontFamily: family });
+    onNotify(`Шрифт «${displayName}» подключён`);
+  };
+
+  const handleDeleteCustomFont = async (entry: CustomFontEntry) => {
+    if (entry.kind === 'google') {
+      removeGoogleFontStylesheet(entry.id);
+    } else {
+      await deleteFontBlob(entry.id).catch(() => {});
+    }
+    const next = customFonts.filter((f) => f.id !== entry.id);
+    persistCustomFonts(next);
+    if (style.customFontId === entry.id) {
+      onChange({ ...style, customFontId: undefined, customFontFamily: undefined });
+    }
+    onNotify(`Шрифт «${entry.name}» удалён`);
+  };
+
+  const handleUploadBgFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('Выберите файл изображения (PNG, JPG, WebP, GIF, SVG)');
+      return;
+    }
+    if (file.size > MAX_BG_FILE_BYTES) {
+      onNotify('Изображение слишком большое (макс. 10 МБ)');
+      return;
+    }
+    try {
+      await saveCustomBackgroundBlob(file);
+      const objectUrl = URL.createObjectURL(file);
+      setActiveUploadedBgCss(objectUrl);
+      setBgUrlInput('');
+      onChange({
+        ...style,
+        background: 'custom',
+        hasUploadedBg: true,
+        bgImageUrl: undefined,
+      });
+      onNotify('Фон загружен');
+    } catch {
+      onNotify('Не удалось сохранить изображение фона');
+    }
+  };
+
+  const handleApplyBgUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = bgUrlInput.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      onNotify('Ссылка должна начинаться с https:// или http://');
+      return;
+    }
+    onChange({
+      ...style,
+      background: 'custom',
+      bgImageUrl: trimmed,
+      hasUploadedBg: false,
+    });
+    onNotify('Фон по ссылке применён');
+  };
+
+  const handleResetBg = () => {
+    void deleteCustomBackgroundBlob().catch(() => {});
+    setActiveUploadedBgCss(null);
+    setBgUrlInput('');
+    onChange({
+      ...style,
+      background: 'solid',
+      bgImageUrl: undefined,
+      hasUploadedBg: false,
+      bgDim: 55,
+      bgBlur: 0,
+    });
+    onNotify('Фон сброшен');
+  };
+
   const accentInk = getContrastInk(colors.accent);
   const previewLight = isLightTheme(colors);
   const glowRatio = style.glowStrength / 100;
   const previewGlowAlpha = glowRatio * (previewLight ? 0.22 : 0.34);
+  const bgDimValue = style.bgDim ?? 55;
+  const bgBlurValue = style.bgBlur ?? 0;
+  const activeFontFamily = style.customFontFamily
+    ? `"${style.customFontFamily.replace(/"/g, '')}", system-ui, sans-serif`
+    : FONT_STACKS[style.font];
+
+  const uploadedBgUrl = style.hasUploadedBg ? getActiveUploadedBgObjectUrl() : null;
+  const activeBgLayerImage =
+    style.background === 'custom'
+      ? style.bgImageUrl
+        ? `url("${style.bgImageUrl.replace(/"/g, '%22')}")`
+        : uploadedBgUrl
+          ? `url("${uploadedBgUrl}")`
+          : null
+      : BUILTIN_BG_ART[style.background] ?? null;
+
+  const canResetBg =
+    style.background !== 'solid' ||
+    Boolean(style.bgImageUrl) ||
+    Boolean(style.hasUploadedBg) ||
+    bgDimValue !== 55 ||
+    bgBlurValue !== 0;
 
   const previewBgStyle = (): React.CSSProperties => {
     if (style.background === 'glow') {
@@ -242,14 +472,6 @@ export function ThemeEditor({
     return { ...base, backgroundColor: colors.surfaceAlt };
   };
 
-  const fontOptions: { id: StyleFontId; label: string }[] = [
-    { id: 'manrope', label: 'Manrope' },
-    { id: 'inter', label: 'Inter' },
-    { id: 'space', label: 'Space Grotesk' },
-    { id: 'serif', label: 'Playfair' },
-    { id: 'mono', label: 'JetBrains Mono' },
-  ];
-
   const surfaceOptions: { id: StyleSurface; label: string }[] = [
     { id: 'elevated', label: t.styleSurfaceElevated },
     { id: 'glass', label: t.styleSurfaceGlass },
@@ -262,13 +484,6 @@ export function ThemeEditor({
     { id: 'soft', label: t.styleCoverSoft },
     { id: 'sharp', label: t.styleCoverSharp },
     { id: 'circle', label: t.styleCoverCircle },
-  ];
-
-  const bgOptions: { id: StyleBackground; label: string }[] = [
-    { id: 'solid', label: t.styleBgSolid },
-    { id: 'glow', label: t.styleBgGlow },
-    { id: 'aurora', label: t.styleBgAurora },
-    { id: 'grid', label: t.styleBgGrid },
   ];
 
   const densityOptions: { id: StyleDensity; label: string }[] = [
@@ -287,6 +502,20 @@ export function ThemeEditor({
         type="file"
         accept=".json"
         onChange={(e) => void handleImportFile(e)}
+        className="hidden"
+      />
+      <input
+        ref={fontFileInputRef}
+        type="file"
+        accept=".ttf,.otf,.woff,.woff2"
+        onChange={(e) => void handleUploadFontFile(e)}
+        className="hidden"
+      />
+      <input
+        ref={bgFileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={(e) => void handleUploadBgFile(e)}
         className="hidden"
       />
 
@@ -372,89 +601,132 @@ export function ThemeEditor({
           )}
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
-          {allPresets.map((preset) => {
-            const active = stylesEqual(style, preset.style);
-            const label = preset.isCustom
-              ? preset.name
-              : t.themePresetNames[preset.id] ?? preset.name;
-            const pc = preset.style.colors;
+        {/* Category filter tabs */}
+        <div className="flex flex-wrap items-center gap-1.5 mb-3">
+          {PRESET_CATEGORIES.map((cat) => {
+            const active = presetCategory === cat.id;
+            const count =
+              cat.id === 'custom'
+                ? customStyles.length
+                : cat.id === 'all'
+                  ? allPresets.length
+                  : BUILTIN_STYLE_PRESETS.filter((p) => (p.category ?? 'classic') === cat.id)
+                      .length;
             return (
-              <div key={preset.id} className="relative group">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onChange({
-                      ...preset.style,
-                      colors: { ...preset.style.colors },
-                    });
-                    setHexDrafts({});
-                  }}
-                  className={`w-full p-2.5 border text-left transition-all flex flex-col gap-2 ${
-                    active
-                      ? 'border-[var(--v-accent)] bg-[var(--v-surface-alt)]'
-                      : 'border-[var(--v-border)] bg-[var(--v-surface)] v-hover-surface'
-                  }`}
-                  style={{ borderRadius: `${Math.min(18, Math.max(4, preset.style.radius))}px` }}
-                >
-                  {/* Miniature swatch card showing colors + radius + cover shape */}
-                  <div
-                    className="h-11 w-full px-2 flex items-center gap-2 border overflow-hidden"
-                    style={{
-                      backgroundColor: pc.bg,
-                      borderColor: pc.border,
-                      borderRadius: `${Math.max(0, Math.round(preset.style.radius * 0.5))}px`,
-                      backgroundImage:
-                        preset.style.background === 'grid'
-                          ? `linear-gradient(to right, ${hexToRgba(pc.text, 0.08)} 1px, transparent 1px), linear-gradient(to bottom, ${hexToRgba(pc.text, 0.08)} 1px, transparent 1px)`
-                          : preset.style.background === 'aurora' || preset.style.background === 'glow'
-                            ? `radial-gradient(ellipse at 20% 20%, ${hexToRgba(pc.accent, 0.35)}, transparent 70%)`
-                            : undefined,
-                      backgroundSize: preset.style.background === 'grid' ? '8px 8px' : undefined,
-                    }}
-                  >
-                    <span
-                      className="w-6 h-6 shrink-0"
-                      style={{
-                        backgroundColor: pc.accent,
-                        borderRadius: COVER_SHAPE_RADIUS[preset.style.coverShape],
-                      }}
-                    />
-                    <div className="flex-1 min-w-0 flex flex-col gap-1">
-                      <span
-                        className="h-1.5 w-4/5 rounded-full block"
-                        style={{ backgroundColor: pc.text }}
-                      />
-                      <span
-                        className="h-1 w-1/2 rounded-full block opacity-60"
-                        style={{ backgroundColor: pc.textMuted }}
-                      />
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between gap-1 min-w-0">
-                    <span
-                      className="text-[12.5px] font-medium text-[var(--v-text)] truncate"
-                      style={{ fontFamily: FONT_STACKS[preset.style.font] }}
-                    >
-                      {label}
-                    </span>
-                    {active && <Check className="w-3.5 h-3.5 text-[var(--v-accent)] shrink-0" />}
-                  </div>
-                </button>
-                {preset.isCustom && (
-                  <button
-                    type="button"
-                    onClick={() => onDeleteStyle(preset.id)}
-                    aria-label={`${t.delete} ${preset.name}`}
-                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[var(--v-surface-alt)] border border-[var(--v-border)] text-[var(--v-text-muted)] hover:text-[#EF4444] hidden group-hover:flex items-center justify-center shadow"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setPresetCategory(cat.id)}
+                className={`h-8 px-3 rounded-lg border text-[12px] font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
+                    : 'bg-[var(--v-surface)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
+                }`}
+              >
+                {cat.label}
+                <span className="ml-1.5 opacity-60 font-mono text-[11px]">{count}</span>
+              </button>
             );
           })}
         </div>
+
+        {filteredPresets.length === 0 ? (
+          <p className="py-5 px-4 rounded-xl border border-dashed border-[var(--v-border)] text-[12.5px] text-[var(--v-text-muted)] text-center">
+            В этой категории пока нет тем. Нажмите «{t.styleSaveBtn}», чтобы сохранить свою.
+          </p>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+            {filteredPresets.map((preset) => {
+              const active = stylesEqual(style, preset.style);
+              const label = preset.isCustom
+                ? preset.name
+                : t.themePresetNames[preset.id] ?? preset.name;
+              const pc = preset.style.colors;
+              const artBg = BUILTIN_BG_ART[preset.style.background];
+              return (
+                <div key={preset.id} className="relative group">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChange({
+                        ...preset.style,
+                        colors: { ...preset.style.colors },
+                      });
+                      setHexDrafts({});
+                    }}
+                    className={`w-full p-2.5 border text-left transition-all flex flex-col gap-2 ${
+                      active
+                        ? 'border-[var(--v-accent)] bg-[var(--v-surface-alt)]'
+                        : 'border-[var(--v-border)] bg-[var(--v-surface)] v-hover-surface'
+                    }`}
+                    style={{ borderRadius: `${Math.min(18, Math.max(4, preset.style.radius))}px` }}
+                  >
+                    {/* Miniature swatch card showing colors + radius + cover shape */}
+                    <div
+                      className="h-11 w-full px-2 flex items-center gap-2 border overflow-hidden"
+                      style={{
+                        backgroundColor: pc.bg,
+                        borderColor: pc.border,
+                        borderRadius: `${Math.max(0, Math.round(preset.style.radius * 0.5))}px`,
+                        backgroundImage: artBg
+                          ? artBg
+                          : preset.style.background === 'grid'
+                            ? `linear-gradient(to right, ${hexToRgba(pc.text, 0.08)} 1px, transparent 1px), linear-gradient(to bottom, ${hexToRgba(pc.text, 0.08)} 1px, transparent 1px)`
+                            : preset.style.background === 'aurora' ||
+                                preset.style.background === 'glow'
+                              ? `radial-gradient(ellipse at 20% 20%, ${hexToRgba(pc.accent, 0.35)}, transparent 70%)`
+                              : undefined,
+                        backgroundSize: artBg
+                          ? 'cover'
+                          : preset.style.background === 'grid'
+                            ? '8px 8px'
+                            : undefined,
+                        backgroundPosition: artBg ? 'center' : undefined,
+                      }}
+                    >
+                      <span
+                        className="w-6 h-6 shrink-0"
+                        style={{
+                          backgroundColor: pc.accent,
+                          borderRadius: COVER_SHAPE_RADIUS[preset.style.coverShape],
+                        }}
+                      />
+                      <div className="flex-1 min-w-0 flex flex-col gap-1">
+                        <span
+                          className="h-1.5 w-4/5 rounded-full block"
+                          style={{ backgroundColor: pc.text }}
+                        />
+                        <span
+                          className="h-1 w-1/2 rounded-full block opacity-60"
+                          style={{ backgroundColor: pc.textMuted }}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-1 min-w-0">
+                      <span
+                        className="text-[12.5px] font-medium text-[var(--v-text)] truncate"
+                        style={{ fontFamily: FONT_STACKS[preset.style.font] }}
+                      >
+                        {label}
+                      </span>
+                      {active && <Check className="w-3.5 h-3.5 text-[var(--v-accent)] shrink-0" />}
+                    </div>
+                  </button>
+                  {preset.isCustom && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteStyle(preset.id)}
+                      aria-label={`${t.delete} ${preset.name}`}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[var(--v-surface-alt)] border border-[var(--v-border)] text-[var(--v-text-muted)] hover:text-[#EF4444] hidden group-hover:flex items-center justify-center shadow"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Main Editor + Rich Live Miniature Player Preview */}
@@ -547,74 +819,296 @@ export function ThemeEditor({
                 </div>
               </div>
 
-              {/* Font family */}
+              {/* Font family + Custom fonts */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[12.5px] font-semibold text-[var(--v-text-muted)] inline-flex items-center gap-1.5">
+                    <Type className="w-3.5 h-3.5" />
+                    <span>{t.styleFontLabel}</span>
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => fontFileInputRef.current?.click()}
+                    className="h-8 px-2.5 rounded-lg border border-[var(--v-border)] bg-[var(--v-surface-alt)] text-[var(--v-text)] text-[12px] font-medium inline-flex items-center gap-1.5 v-hover-surface transition-colors whitespace-nowrap"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Загрузить шрифт</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {FONT_OPTIONS.map((opt) => {
+                    const active = !style.customFontId && style.font === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          onChange({
+                            ...style,
+                            font: opt.id,
+                            customFontId: undefined,
+                            customFontFamily: undefined,
+                          })
+                        }
+                        className={`h-9 px-3.5 rounded-lg border text-[13px] font-medium transition-colors ${
+                          active
+                            ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
+                            : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
+                        }`}
+                        style={{
+                          fontFamily: FONT_STACKS[opt.id],
+                          fontSize: opt.id === 'pixel' ? '10.5px' : undefined,
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                  {customFonts.map((entry) => {
+                    const active = style.customFontId === entry.id;
+                    return (
+                      <div key={entry.id} className="inline-flex items-center">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChange({
+                              ...style,
+                              customFontId: entry.id,
+                              customFontFamily: entry.family,
+                            })
+                          }
+                          className={`h-9 pl-3 pr-2 rounded-l-lg border border-r-0 text-[13px] font-medium transition-colors ${
+                            active
+                              ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
+                              : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
+                          }`}
+                          style={{ fontFamily: `"${entry.family}", system-ui, sans-serif` }}
+                        >
+                          {entry.name}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteCustomFont(entry)}
+                          title={`Удалить шрифт ${entry.name}`}
+                          aria-label={`Удалить шрифт ${entry.name}`}
+                          className={`h-9 px-2 rounded-r-lg border text-[var(--v-text-muted)] hover:text-[#EF4444] transition-colors ${
+                            active
+                              ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)]'
+                              : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] v-hover-surface'
+                          }`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Add custom font via Google Fonts CSS URL or set name for uploaded file */}
+                <form
+                  onSubmit={handleAddGoogleFont}
+                  className="p-3 rounded-xl bg-[var(--v-surface-alt)]/50 border border-[var(--v-border)] flex flex-col sm:flex-row gap-2"
+                >
+                  <div className="relative flex-1 min-w-0">
+                    <Link2 className="w-3.5 h-3.5 text-[var(--v-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="url"
+                      value={fontUrlInput}
+                      onChange={(e) => setFontUrlInput(e.target.value)}
+                      placeholder="https://fonts.googleapis.com/css2?family=Rubik&display=swap"
+                      className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[var(--v-surface)] border border-[var(--v-border)] text-[12px] text-[var(--v-text)] placeholder:text-[var(--v-text-muted)]"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={fontNameInput}
+                    onChange={(e) => setFontNameInput(e.target.value)}
+                    placeholder="Название (необяз.)"
+                    maxLength={32}
+                    className="h-8 px-2.5 rounded-lg bg-[var(--v-surface)] border border-[var(--v-border)] text-[12px] text-[var(--v-text)] placeholder:text-[var(--v-text-muted)] sm:w-40"
+                  />
+                  <button
+                    type="submit"
+                    className="h-8 px-3 rounded-lg bg-[var(--v-accent)] text-[var(--v-accent-ink)] text-[12px] font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Добавить
+                  </button>
+                </form>
+                <p className="text-[11px] text-[var(--v-text-muted)]">
+                  Загрузка локальных файлов .ttf / .otf / .woff2 (до 8 МБ) или подключение по ссылке Google Fonts CSS.
+                </p>
+              </div>
+
+              {/* Background picker (presets + custom image + dim/blur + reset) */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[12.5px] font-semibold text-[var(--v-text-muted)] inline-flex items-center gap-1.5">
+                    <Image className="w-3.5 h-3.5" />
+                    <span>{t.styleBgLabel}</span>
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => bgFileInputRef.current?.click()}
+                      className="h-8 px-2.5 rounded-lg border border-[var(--v-border)] bg-[var(--v-surface-alt)] text-[var(--v-text)] text-[12px] font-medium inline-flex items-center gap-1.5 v-hover-surface transition-colors whitespace-nowrap"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Загрузить фон</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canResetBg}
+                      onClick={handleResetBg}
+                      className="h-8 px-2.5 rounded-lg border border-[var(--v-border)] text-[var(--v-text-muted)] hover:text-[var(--v-text)] v-hover-surface disabled:opacity-40 text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Сбросить фон</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {BG_ART_PRESETS.map((opt) => {
+                    const active = style.background === opt.id;
+                    const isArt = Boolean(BUILTIN_BG_ART[opt.id]);
+                    const swatchStyle: React.CSSProperties = isArt
+                      ? {
+                          backgroundImage: opt.preview,
+                          backgroundSize: 'cover',
+                          backgroundPosition: 'center',
+                        }
+                      : opt.id === 'glow'
+                        ? {
+                            backgroundColor: colors.bg,
+                            backgroundImage: `radial-gradient(ellipse 90% 70% at 50% 0%, ${hexToRgba(colors.accent, 0.45)}, transparent 75%)`,
+                          }
+                        : opt.id === 'aurora'
+                          ? {
+                              backgroundColor: colors.bg,
+                              backgroundImage: `radial-gradient(ellipse 70% 65% at 20% 10%, ${hexToRgba(colors.accent, 0.45)}, transparent 75%), radial-gradient(ellipse 70% 65% at 85% 80%, ${hexToRgba(colors.success, 0.4)}, transparent 75%)`,
+                            }
+                          : opt.id === 'grid'
+                            ? {
+                                backgroundColor: colors.bg,
+                                backgroundImage: `linear-gradient(to right, ${hexToRgba(colors.text, 0.14)} 1px, transparent 1px), linear-gradient(to bottom, ${hexToRgba(colors.text, 0.14)} 1px, transparent 1px)`,
+                                backgroundSize: '10px 10px',
+                              }
+                            : { backgroundColor: colors.bg };
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          onChange({
+                            ...style,
+                            background: opt.id,
+                            bgImageUrl: undefined,
+                            hasUploadedBg: false,
+                          })
+                        }
+                        className={`p-1.5 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
+                            : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
+                        }`}
+                      >
+                        <div
+                          className="h-11 w-full rounded-lg border border-black/15 mb-1.5"
+                          style={swatchStyle}
+                        />
+                        <div className="flex items-center justify-between gap-1 px-0.5">
+                          <span className="text-[11.5px] font-medium truncate">{opt.label}</span>
+                          {active && <Check className="w-3 h-3 text-[var(--v-accent)] shrink-0" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Custom background URL input */}
+                <form
+                  onSubmit={handleApplyBgUrl}
+                  className="p-3 rounded-xl bg-[var(--v-surface-alt)]/50 border border-[var(--v-border)] flex flex-col sm:flex-row gap-2"
+                >
+                  <div className="relative flex-1 min-w-0">
+                    <Link2 className="w-3.5 h-3.5 text-[var(--v-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="url"
+                      value={bgUrlInput}
+                      onChange={(e) => setBgUrlInput(e.target.value)}
+                      placeholder="Ссылка на изображение фона (https://...)"
+                      className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-[var(--v-surface)] border border-[var(--v-border)] text-[12px] text-[var(--v-text)] placeholder:text-[var(--v-text-muted)]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="h-8 px-3 rounded-lg bg-[var(--v-accent)] text-[var(--v-accent-ink)] text-[12px] font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Применить
+                  </button>
+                </form>
+
+                {/* Dim & Blur sliders */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="p-3 rounded-xl bg-[var(--v-surface-alt)]/60 border border-[var(--v-border)]">
+                    <div className="flex items-center justify-between text-[12px] mb-1.5">
+                      <span className="font-medium text-[var(--v-text)]">Затемнение фона</span>
+                      <span className="font-mono tabular-nums text-[var(--v-accent)]">
+                        {bgDimValue}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={90}
+                      step={2}
+                      value={bgDimValue}
+                      onChange={(e) => onChange({ ...style, bgDim: Number(e.target.value) })}
+                      className="w-full accent-[var(--v-accent)]"
+                    />
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-[var(--v-surface-alt)]/60 border border-[var(--v-border)]">
+                    <div className="flex items-center justify-between text-[12px] mb-1.5">
+                      <span className="font-medium text-[var(--v-text)]">Размытие фона</span>
+                      <span className="font-mono tabular-nums text-[var(--v-accent)]">
+                        {bgBlurValue} px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={24}
+                      step={1}
+                      value={bgBlurValue}
+                      onChange={(e) => onChange({ ...style, bgBlur: Number(e.target.value) })}
+                      className="w-full accent-[var(--v-accent)]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Surface material */}
               <div>
                 <p className="text-[12.5px] font-semibold text-[var(--v-text-muted)] mb-2">
-                  {t.styleFontLabel}
+                  {t.styleSurfaceLabel}
                 </p>
-                <div className="flex flex-wrap gap-2">
-                  {fontOptions.map((opt) => (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {surfaceOptions.map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => onChange({ ...style, font: opt.id })}
-                      className={`h-9 px-3.5 rounded-lg border text-[13px] font-medium transition-colors ${
-                        style.font === opt.id
+                      onClick={() => onChange({ ...style, surface: opt.id })}
+                      className={`h-9 px-3 rounded-lg border text-[12.5px] font-medium transition-colors ${
+                        style.surface === opt.id
                           ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
                           : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
                       }`}
-                      style={{ fontFamily: FONT_STACKS[opt.id] }}
                     >
                       {opt.label}
                     </button>
                   ))}
-                </div>
-              </div>
-
-              {/* Surface material & Background atmosphere */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <p className="text-[12.5px] font-semibold text-[var(--v-text-muted)] mb-2">
-                    {t.styleSurfaceLabel}
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    {surfaceOptions.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => onChange({ ...style, surface: opt.id })}
-                        className={`h-9 px-3 rounded-lg border text-[12.5px] font-medium transition-colors ${
-                          style.surface === opt.id
-                            ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
-                            : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <p className="text-[12.5px] font-semibold text-[var(--v-text-muted)] mb-2">
-                    {t.styleBgLabel}
-                  </p>
-                  <div className="grid grid-cols-2 gap-2">
-                    {bgOptions.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => onChange({ ...style, background: opt.id })}
-                        className={`h-9 px-3 rounded-lg border text-[12.5px] font-medium transition-colors ${
-                          style.background === opt.id
-                            ? 'bg-[var(--v-accent)]/15 border-[var(--v-accent)] text-[var(--v-text)]'
-                            : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] v-hover-surface hover:text-[var(--v-text)]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
                 </div>
               </div>
 
@@ -716,20 +1210,37 @@ export function ThemeEditor({
             {t.themePreviewLabel}
           </p>
           <div
-            className="overflow-hidden border"
+            className="relative overflow-hidden border"
             style={{
               ...previewBgStyle(),
               borderColor: colors.border,
               borderRadius: `${style.radius}px`,
-              fontFamily: FONT_STACKS[style.font],
+              fontFamily: activeFontFamily,
               boxShadow:
                 glowRatio > 0
                   ? `0 12px 32px rgba(0,0,0,0.32), 0 0 ${Math.round(glowRatio * 28)}px ${hexToRgba(colors.accent, glowRatio * 0.22)}`
                   : '0 10px 24px rgba(0,0,0,0.25)',
             }}
           >
+            {activeBgLayerImage && (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -inset-4 bg-cover bg-center"
+                  style={{
+                    backgroundImage: activeBgLayerImage,
+                    filter: `blur(${Math.min(18, bgBlurValue)}px)`,
+                  }}
+                />
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0"
+                  style={{ backgroundColor: hexToRgba(colors.bg, bgDimValue / 100) }}
+                />
+              </>
+            )}
             {/* Mini workspace body */}
-            <div className="grid grid-cols-[54px_minmax(0,1fr)] min-h-[212px]">
+            <div className="relative z-10 grid grid-cols-[54px_minmax(0,1fr)] min-h-[212px]">
               {/* Mini sidebar */}
               <div
                 className="p-2.5 flex flex-col items-center gap-3 border-r"
@@ -861,7 +1372,7 @@ export function ThemeEditor({
 
             {/* Mini player bar */}
             <div
-              className="px-3.5 py-2.5 border-t flex flex-col gap-2"
+              className="relative z-10 px-3.5 py-2.5 border-t flex flex-col gap-2"
               style={{
                 backgroundColor:
                   style.surface === 'glass'

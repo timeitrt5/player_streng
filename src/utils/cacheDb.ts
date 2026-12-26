@@ -1,8 +1,9 @@
-import type { CacheStats } from '../types/audio';
+import type { CacheStats, TrackMetadataRecord } from '../types/audio';
 
 const DB_NAME = 'volna_audio_cache_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_AUDIO = 'audio_blobs';
+const STORE_METADATA = 'track_metadata';
 
 interface StoredAudioRecord {
   id: string;
@@ -18,6 +19,9 @@ function openDb(): Promise<IDBDatabase> {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_AUDIO)) {
         db.createObjectStore(STORE_AUDIO, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_METADATA)) {
+        db.createObjectStore(STORE_METADATA, { keyPath: 'id' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -127,20 +131,114 @@ export async function getCacheStats(): Promise<CacheStats> {
       };
     });
 
-    let quotaBytes = 512 * 1024 * 1024;
-    if (navigator.storage?.estimate) {
-      const est = await navigator.storage.estimate();
-      if (est.quota) quotaBytes = Math.min(est.quota, 4 * 1024 * 1024 * 1024);
-    }
-
     const totalBytes = records.reduce((sum, r) => sum + (r.size || r.blob?.size || 0), 0);
     return {
       count: records.length,
       totalBytes,
-      quotaBytes,
       cachedIds: records.map((r) => r.id),
     };
   } catch {
-    return { count: 0, totalBytes: 0, quotaBytes: 512 * 1024 * 1024, cachedIds: [] };
+    return { count: 0, totalBytes: 0, cachedIds: [] };
+  }
+}
+
+export async function getTrackMetadata(id: string): Promise<TrackMetadataRecord | null> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_METADATA, 'readonly');
+      const req = tx.objectStore(STORE_METADATA).get(id);
+      req.onsuccess = () => {
+        db.close();
+        resolve((req.result as TrackMetadataRecord | undefined) ?? null);
+      };
+      req.onerror = () => {
+        db.close();
+        reject(req.error);
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function getAllTrackMetadata(): Promise<Record<string, TrackMetadataRecord>> {
+  try {
+    const db = await openDb();
+    const rows = await new Promise<TrackMetadataRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_METADATA, 'readonly');
+      const req = tx.objectStore(STORE_METADATA).getAll();
+      req.onsuccess = () => {
+        db.close();
+        resolve((req.result as TrackMetadataRecord[]) ?? []);
+      };
+      req.onerror = () => {
+        db.close();
+        reject(req.error);
+      };
+    });
+    const map: Record<string, TrackMetadataRecord> = {};
+    for (const row of rows) {
+      if (row?.id) map[row.id] = row;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function putTrackMetadata(record: TrackMetadataRecord): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readwrite');
+    tx.objectStore(STORE_METADATA).put(record);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+export async function putTrackMetadataBatch(records: TrackMetadataRecord[]): Promise<void> {
+  if (records.length === 0) return;
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readwrite');
+    const store = tx.objectStore(STORE_METADATA);
+    for (const rec of records) {
+      store.put(rec);
+    }
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+export async function deleteTrackMetadata(id: string): Promise<void> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_METADATA, 'readwrite');
+      tx.objectStore(STORE_METADATA).delete(id);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    });
+  } catch {
+    // ignore missing store / offline edge cases
   }
 }

@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -359,6 +362,278 @@ app.post('/api/sources/check', async (req, res) => {
     checkedAt: Date.now(),
     error: reachable ? undefined : `HTTP ${httpStatus ?? 0}`,
   });
+});
+
+// Dedicated local downloads folder on disk (no artificial size/quota caps)
+const SAFE_DOWNLOAD_ID = /^[a-zA-Z0-9_-]{1,120}$/;
+const ALLOWED_AUDIO_EXT = new Set(['.flac', '.mp3', '.wav', '.ogg', '.m4a', '.aac', '.opus', '.bin']);
+const MIME_BY_EXT: Record<string, string> = {
+  '.flac': 'audio/flac',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.opus': 'audio/opus',
+};
+
+function resolveDownloadsDir(): string {
+  const candidates = [
+    process.env.DOWNLOADS_DIR,
+    path.join(os.homedir(), 'Music', 'Волна'),
+    path.resolve(__dirname, 'downloads'),
+  ].filter((v): v is string => Boolean(v));
+  for (const dir of candidates) {
+    try {
+      const resolved = path.resolve(dir);
+      fs.mkdirSync(resolved, { recursive: true });
+      fs.accessSync(resolved, fs.constants.W_OK);
+      return resolved;
+    } catch {
+      // try fallback
+    }
+  }
+  const fallback = path.resolve(__dirname, 'downloads');
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
+const DOWNLOADS_DIR = resolveDownloadsDir();
+
+interface DiskManifestEntry {
+  fileName: string;
+  size: number;
+  mime: string;
+  savedAt: number;
+}
+
+function safeDownloadPath(fileName: string): string | null {
+  const base = path.basename(String(fileName || ''));
+  if (!base || base === '.' || base === '..') return null;
+  const resolved = path.resolve(DOWNLOADS_DIR, base);
+  if (!resolved.startsWith(DOWNLOADS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function sanitizeFileBase(raw: string): string {
+  return (
+    String(raw || 'track')
+      .replace(/[<>:"/\\|?*\u0000-\u001F]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100) || 'track'
+  );
+}
+
+function readDiskManifest(): Record<string, DiskManifestEntry> {
+  const mp = safeDownloadPath('manifest.json');
+  if (!mp || !fs.existsSync(mp)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(mp, 'utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, DiskManifestEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeDiskManifest(manifest: Record<string, DiskManifestEntry>): void {
+  const mp = safeDownloadPath('manifest.json');
+  if (!mp) return;
+  fs.writeFileSync(mp, JSON.stringify(manifest, null, 2), 'utf8');
+}
+
+app.get('/api/downloads', (_req, res) => {
+  const manifest = readDiskManifest();
+  const cachedIds: string[] = [];
+  let totalBytes = 0;
+  let dirty = false;
+  for (const [id, entry] of Object.entries(manifest)) {
+    if (!SAFE_DOWNLOAD_ID.test(id) || !entry?.fileName) continue;
+    const fp = safeDownloadPath(entry.fileName);
+    if (fp && fs.existsSync(fp)) {
+      totalBytes += fs.statSync(fp).size;
+      cachedIds.push(id);
+    } else {
+      delete manifest[id];
+      dirty = true;
+    }
+  }
+  if (dirty) writeDiskManifest(manifest);
+  res.json({
+    dir: DOWNLOADS_DIR,
+    count: cachedIds.length,
+    totalBytes,
+    cachedIds,
+  });
+});
+
+app.put('/api/downloads/:id', (req, res) => {
+  const id = String(req.params.id || '');
+  if (!SAFE_DOWNLOAD_ID.test(id)) {
+    res.status(400).json({ error: 'Invalid track id.' });
+    return;
+  }
+  const rawExt = cleanString(req.query.ext, 10).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const ext = ALLOWED_AUDIO_EXT.has(`.${rawExt}`) ? `.${rawExt}` : '.bin';
+  const nameHint = sanitizeFileBase(cleanString(req.query.name, 120) || id);
+  const mime = cleanString(req.headers['content-type'], 80) || MIME_BY_EXT[ext] || 'application/octet-stream';
+
+  const manifest = readDiskManifest();
+  if (manifest[id]?.fileName) {
+    const prev = safeDownloadPath(manifest[id].fileName);
+    if (prev && fs.existsSync(prev)) {
+      try { fs.unlinkSync(prev); } catch {}
+    }
+  }
+
+  const fileName = `${nameHint}-${id.slice(-8)}${ext}`;
+  const target = safeDownloadPath(fileName);
+  const tempPath = safeDownloadPath(`.tmp-${id}-${Date.now()}${ext}`);
+  if (!target || !tempPath) {
+    res.status(400).json({ error: 'Invalid file path.' });
+    return;
+  }
+
+  let bytesWritten = 0;
+  const out = fs.createWriteStream(tempPath);
+  req.on('data', (chunk: Buffer) => {
+    bytesWritten += chunk.length;
+  });
+  req.on('error', () => {
+    out.destroy();
+    try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+  });
+  out.on('error', () => {
+    try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to write file to disk.' });
+  });
+  out.on('finish', () => {
+    try {
+      fs.renameSync(tempPath, target);
+      manifest[id] = { fileName, size: bytesWritten, mime, savedAt: Date.now() };
+      writeDiskManifest(manifest);
+      res.json({ fileName, size: bytesWritten, dir: DOWNLOADS_DIR });
+    } catch {
+      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+      res.status(500).json({ error: 'Failed to finalize file.' });
+    }
+  });
+  req.pipe(out);
+});
+
+app.get('/api/downloads/:id', (req, res) => {
+  const id = String(req.params.id || '');
+  if (!SAFE_DOWNLOAD_ID.test(id)) {
+    res.status(400).json({ error: 'Invalid track id.' });
+    return;
+  }
+  const manifest = readDiskManifest();
+  const entry = manifest[id];
+  if (!entry?.fileName) {
+    res.status(404).end();
+    return;
+  }
+  const target = safeDownloadPath(entry.fileName);
+  if (!target || !fs.existsSync(target)) {
+    res.status(404).end();
+    return;
+  }
+  const ext = path.extname(target).toLowerCase();
+  res.setHeader('Content-Type', entry.mime || MIME_BY_EXT[ext] || 'application/octet-stream');
+  res.sendFile(target);
+});
+
+app.delete('/api/downloads/:id', (req, res) => {
+  const id = String(req.params.id || '');
+  if (!SAFE_DOWNLOAD_ID.test(id)) {
+    res.status(400).json({ error: 'Invalid track id.' });
+    return;
+  }
+  const manifest = readDiskManifest();
+  const entry = manifest[id];
+  if (entry?.fileName) {
+    const target = safeDownloadPath(entry.fileName);
+    if (target && fs.existsSync(target)) {
+      try { fs.unlinkSync(target); } catch {}
+    }
+  }
+  delete manifest[id];
+  writeDiskManifest(manifest);
+  res.json({ deleted: true });
+});
+
+app.post('/api/downloads/clear', (req, res) => {
+  const keepList = Array.isArray(req.body?.keepIds) ? req.body.keepIds.map(String) : [];
+  const keep = new Set(keepList);
+  const manifest = readDiskManifest();
+  for (const [id, entry] of Object.entries(manifest)) {
+    if (keep.has(id)) continue;
+    if (entry?.fileName) {
+      const target = safeDownloadPath(entry.fileName);
+      if (target && fs.existsSync(target)) {
+        try { fs.unlinkSync(target); } catch {}
+      }
+    }
+    delete manifest[id];
+  }
+  writeDiskManifest(manifest);
+  res.json({ cleared: true });
+});
+
+app.post('/api/downloads/open-folder', (_req, res) => {
+  const cmd =
+    process.platform === 'win32'
+      ? 'explorer.exe'
+      : process.platform === 'darwin'
+        ? 'open'
+        : 'xdg-open';
+  try {
+    execFile(cmd, [DOWNLOADS_DIR], (err) => {
+      if (err) {
+        res.json({ opened: false, dir: DOWNLOADS_DIR });
+      } else {
+        res.json({ opened: true, dir: DOWNLOADS_DIR });
+      }
+    });
+  } catch {
+    res.json({ opened: false, dir: DOWNLOADS_DIR });
+  }
+});
+
+app.get('/api/updates/releases', async (_req, res) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const ghRes = await fetch(
+      'https://api.github.com/repos/timeitrt5/player_streng/releases?per_page=10',
+      {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Soundwave-Player',
+        },
+        signal: controller.signal,
+      },
+    );
+    if (!ghRes.ok) {
+      res.status(ghRes.status).json({
+        ok: false,
+        status: ghRes.status,
+        error: `HTTP ${ghRes.status}`,
+      });
+      return;
+    }
+    const releases = await ghRes.json();
+    res.json({ ok: true, releases: Array.isArray(releases) ? releases : [] });
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    res.status(502).json({
+      ok: false,
+      status: 0,
+      error: isTimeout ? 'тайм-аут' : err instanceof Error ? err.message : 'ошибка сети',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 async function startServer() {

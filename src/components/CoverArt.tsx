@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Disc3 } from 'lucide-react';
 
 interface CoverArtProps {
@@ -9,7 +9,7 @@ interface CoverArtProps {
   iconClassName?: string;
 }
 
-export function CoverArt({
+export const CoverArt = memo(function CoverArt({
   src,
   alt,
   accentColor = '#2A2D34',
@@ -49,9 +49,10 @@ export function CoverArt({
         alt={alt}
         referrerPolicy="no-referrer"
         loading="lazy"
+        decoding="async"
         onError={() => setFailed(true)}
         className="w-full h-full object-cover block"
       />
     </div>
   );
-}
+});

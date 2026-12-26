@@ -25,8 +25,14 @@ export function QueuePanel({
   const upcoming = currentIdx >= 0 ? queue.slice(currentIdx + 1) : queue;
 
   return (
-    <aside className="w-[300px] shrink-0 bg-[var(--v-surface)] border-l border-[var(--v-border)] flex flex-col min-h-0 select-none">
-      <div className="h-14 px-4 border-b border-[var(--v-border)] flex items-center justify-between shrink-0">
+    <>
+      <div
+        className="lg:hidden fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px]"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside className="fixed lg:static inset-y-0 right-0 z-40 lg:z-auto w-[300px] max-w-[86vw] shrink-0 bg-[var(--v-surface)] border-l border-[var(--v-border)] shadow-2xl lg:shadow-none flex flex-col min-h-0 select-none">
+        <div className="h-14 px-4 border-b border-[var(--v-border)] flex items-center justify-between shrink-0">
         <span className="text-[14.5px] font-semibold text-[var(--v-text)]">{t.queueTitle}</span>
         <button
           type="button"
@@ -119,7 +125,8 @@ export function QueuePanel({
             </div>
           )}
         </div>
-      </div>
-    </aside>
+        </div>
+      </aside>
+    </>
   );
 }

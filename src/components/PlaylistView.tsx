@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Edit3, FolderPlus, Heart, Library, ListMusic, Pause, Play, Shuffle, Trash2 } from 'lucide-react';
+import { Download, Edit3, FolderPlus, Heart, Library, ListMusic, Pause, Play, Shuffle, Trash2, Upload } from 'lucide-react';
 import type { TranslationDict } from '../i18n/translations';
 import type { Playlist, Track } from '../types/audio';
 import { CoverArt } from './CoverArt';
@@ -24,10 +24,15 @@ interface PlaylistViewProps {
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
   onRemoveFromPlaylist?: (playlistId: string, trackId: string) => void;
   onDeleteLocalTrack?: (trackId: string) => void;
+  onEditTrack?: (track: Track) => void;
+  onBatchEditTracks?: (tracks: Track[]) => void;
   onCreatePlaylistWithTrack: (trackId: string) => void;
   onEditPlaylist?: (playlist: Playlist) => void;
   onDeletePlaylist?: (playlistId: string) => void;
   onImportFiles?: () => void;
+  onExportPlaylistM3u?: (playlist: Playlist, tracks: Track[]) => void;
+  onExportPlaylistJson?: (playlist: Playlist, tracks: Track[]) => void;
+  onImportPlaylist?: () => void;
 }
 
 export function PlaylistView({
@@ -49,10 +54,15 @@ export function PlaylistView({
   onAddToPlaylist,
   onRemoveFromPlaylist,
   onDeleteLocalTrack,
+  onEditTrack,
+  onBatchEditTracks,
   onCreatePlaylistWithTrack,
   onEditPlaylist,
   onDeletePlaylist,
   onImportFiles,
+  onExportPlaylistM3u,
+  onExportPlaylistJson,
+  onImportPlaylist,
 }: PlaylistViewProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -100,7 +110,7 @@ export function PlaylistView({
         backgroundImage: `linear-gradient(180deg, ${accent}2E 0%, transparent 320px)`,
       }}
     >
-      <div className="max-w-[1200px] mx-auto px-6 lg:px-8 py-8 pb-12">
+      <div className="max-w-[1200px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-8 pb-10 sm:pb-12">
         <div className="flex flex-col sm:flex-row sm:items-end gap-6 pb-7">
           {mode === 'playlist' && mosaicCovers.length >= 4 ? (
             <div className="w-[168px] h-[168px] rounded-xl overflow-hidden grid grid-cols-2 grid-rows-2 shadow-2xl border border-[var(--v-border)] shrink-0">
@@ -208,6 +218,42 @@ export function PlaylistView({
             </button>
           )}
 
+          {mode === 'playlist' && playlist && onExportPlaylistM3u && (
+            <button
+              type="button"
+              onClick={() => onExportPlaylistM3u(playlist, tracks)}
+              title="Экспорт плейлиста в .m3u (UTF-8)"
+              className="h-10 px-3 rounded-lg border border-[var(--v-border)] hover:bg-[var(--v-hover)] text-[var(--v-text)] text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>.M3U</span>
+            </button>
+          )}
+
+          {mode === 'playlist' && playlist && onExportPlaylistJson && (
+            <button
+              type="button"
+              onClick={() => onExportPlaylistJson(playlist, tracks)}
+              title="Экспорт плейлиста в .json"
+              className="h-10 px-3 rounded-lg border border-[var(--v-border)] hover:bg-[var(--v-hover)] text-[var(--v-text)] text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>.JSON</span>
+            </button>
+          )}
+
+          {mode === 'playlist' && onImportPlaylist && (
+            <button
+              type="button"
+              onClick={onImportPlaylist}
+              title="Импорт плейлиста (.m3u / .json)"
+              className="h-10 px-3 rounded-lg border border-[var(--v-border)] hover:bg-[var(--v-hover)] text-[var(--v-text-muted)] hover:text-[var(--v-text)] text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Импорт</span>
+            </button>
+          )}
+
           {mode === 'playlist' &&
             playlist &&
             onDeletePlaylist &&
@@ -261,6 +307,8 @@ export function PlaylistView({
             onAddToPlaylist={onAddToPlaylist}
             onRemoveFromPlaylist={onRemoveFromPlaylist}
             onDeleteLocalTrack={onDeleteLocalTrack}
+            onEditTrack={onEditTrack}
+            onBatchEditTracks={onBatchEditTracks}
             onCreatePlaylistWithTrack={onCreatePlaylistWithTrack}
             emptyTitle={
               mode === 'liked'

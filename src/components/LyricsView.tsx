@@ -25,6 +25,7 @@ interface LyricsViewProps {
   isPlaying: boolean;
   searchingOnline: boolean;
   generatingAi: boolean;
+  lyricsNotFound?: boolean;
   getPlaybackTime?: () => number;
   getFrequencyData?: (target: Uint8Array<ArrayBuffer>) => boolean;
   onSeek: (time: number) => void;
@@ -138,6 +139,7 @@ export function LyricsView({
   isPlaying,
   searchingOnline,
   generatingAi,
+  lyricsNotFound = false,
   getPlaybackTime,
   getFrequencyData,
   onSeek,
@@ -238,7 +240,9 @@ export function LyricsView({
     }
 
     let rafId = 0;
+    let hidden = typeof document !== 'undefined' && document.hidden;
     const tick = () => {
+      if (hidden) return;
       const rawTime = getPlaybackTime ? getPlaybackTime() : currentTime;
       const tNow = rawTime + syncOffset;
 
@@ -268,8 +272,17 @@ export function LyricsView({
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const onVisibility = () => {
+      hidden = document.hidden;
+      cancelAnimationFrame(rafId);
+      if (!hidden) rafId = requestAnimationFrame(tick);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if (!hidden) rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, syncOffset, lines, lineTimings, getPlaybackTime, getFrequencyData]);
 
@@ -353,7 +366,7 @@ export function LyricsView({
         className="hidden"
       />
 
-      <div className="max-w-[1180px] mx-auto px-6 lg:px-10 py-8 grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-10 lg:gap-14 items-start">
+      <div className="max-w-[1180px] mx-auto px-3.5 sm:px-6 lg:px-10 py-5 sm:py-8 grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-7 lg:gap-14 items-start">
         {/* Left: Artwork + Actions */}
         <div className="lg:sticky lg:top-8 flex flex-col">
           <div className={`w-full max-w-[300px] rounded-xl ${isPlaying ? 'lyric-cover-aura' : ''}`}>
@@ -642,9 +655,13 @@ export function LyricsView({
             </div>
           ) : (
             <div className="py-16 px-6 rounded-xl border border-dashed border-[var(--v-border)] bg-[var(--v-surface)]/70 text-center">
-              <p className="text-[16px] font-semibold text-[var(--v-text)]">{t.noLyricsTitle}</p>
+              <p className="text-[16px] font-semibold text-[var(--v-text)]">
+                {lyricsNotFound ? 'Текст не найден' : t.noLyricsTitle}
+              </p>
               <p className="mt-1.5 text-[14px] text-[var(--v-text-muted)] max-w-md mx-auto">
-                {t.noLyricsDesc}
+                {lyricsNotFound
+                  ? 'Точное совпадение по исполнителю, названию и длительности (±5 с) не найдено. Попробуйте повторить поиск, загрузить файл .lrc или ввести текст вручную.'
+                  : t.noLyricsDesc}
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                 <button

@@ -37,6 +37,8 @@ interface SearchViewProps {
   onDownloadToDisk: (track: Track) => void;
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
   onDeleteLocalTrack: (trackId: string) => void;
+  onEditTrack?: (track: Track) => void;
+  onBatchEditTracks?: (tracks: Track[]) => void;
   onCreatePlaylistWithTrack: (trackId: string) => void;
 }
 
@@ -66,6 +68,8 @@ export function SearchView({
   onDownloadToDisk,
   onAddToPlaylist,
   onDeleteLocalTrack,
+  onEditTrack,
+  onBatchEditTracks,
   onCreatePlaylistWithTrack,
 }: SearchViewProps) {
   const trimmed = query.trim();
@@ -97,7 +101,7 @@ export function SearchView({
   ];
 
   return (
-    <div className="max-w-[1180px] mx-auto px-6 lg:px-8 py-7 pb-12">
+    <div className="max-w-[1180px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-7 pb-10 sm:pb-12">
       {/* Header + Scope toggle */}
       <div className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b border-[var(--v-border)]">
         <div>
@@ -223,6 +227,43 @@ export function SearchView({
               {t.retry}
             </button>
           </div>
+        ) : trimmed && activeList.length === 0 ? (
+          <div className="py-16 px-6 text-center rounded-xl border border-dashed border-[var(--v-border)] bg-[var(--v-surface)]">
+            <p className="text-[16px] font-semibold text-[var(--v-text)]">{t.nothingFound}</p>
+            <p className="mt-1.5 text-[14px] text-[var(--v-text-muted)] max-w-md mx-auto">
+              По запросу «{trimmed}»{' '}
+              {scope === 'online'
+                ? 'в выбранном источнике совпадений не найдено. Попробуйте изменить запрос или искать по всем источникам.'
+                : 'в локальной библиотеке ничего не найдено. Попробуйте поискать в интернете.'}
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              {scope === 'online' && sourceFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => onSourceFilterChange('all')}
+                  className="h-9 px-4 rounded-lg bg-[var(--v-accent)] hover:bg-[var(--v-accent-hover)] text-[var(--v-accent-ink)] text-[13px] font-semibold"
+                >
+                  Все источники
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onScopeChange(scope === 'online' ? 'library' : 'online')}
+                className="h-9 px-4 rounded-lg bg-[var(--v-active)] hover:bg-[var(--v-track-bg)] text-[var(--v-text)] text-[13px] font-medium"
+              >
+                {scope === 'online' ? 'Искать в библиотеке' : 'Искать в интернете'}
+              </button>
+              {scope === 'online' && (
+                <button
+                  type="button"
+                  onClick={onRetryOnline}
+                  className="h-9 px-4 rounded-lg border border-[var(--v-border)] hover:bg-[var(--v-hover)] text-[var(--v-text)] text-[13px] font-medium"
+                >
+                  {t.retry}
+                </button>
+              )}
+            </div>
+          </div>
         ) : (
           <TrackList
             t={t}
@@ -239,6 +280,8 @@ export function SearchView({
             onDownloadToDisk={onDownloadToDisk}
             onAddToPlaylist={onAddToPlaylist}
             onDeleteLocalTrack={onDeleteLocalTrack}
+            onEditTrack={onEditTrack}
+            onBatchEditTracks={onBatchEditTracks}
             onCreatePlaylistWithTrack={onCreatePlaylistWithTrack}
             emptyTitle={t.nothingFound}
             emptyDescription={t.nothingFoundDesc}

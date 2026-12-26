@@ -10,11 +10,33 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type { TranslationDict } from '../i18n/translations';
-import type { MoodFilter, Playlist, Track, WaveSource } from '../types/audio';
+import type { MoodFilter, Playlist, Track, WaveFilters, WaveSource } from '../types/audio';
+import { matchesWaveFilters } from '../utils/onlineMusic';
 import { CoverArt } from './CoverArt';
 import { TrackList } from './TrackList';
 
 const MOOD_IDS: MoodFilter[] = ['all', 'evening', 'focus', 'energy', 'calm'];
+
+const GENRE_OPTIONS: { id: string; label: string }[] = [
+  { id: 'all', label: 'Любой жанр' },
+  { id: 'electronic', label: 'Электроника' },
+  { id: 'rock', label: 'Рок / Инди' },
+  { id: 'pop', label: 'Поп' },
+  { id: 'hiphop', label: 'Хип-хоп / Рэп' },
+  { id: 'lofi', label: 'Lo-Fi' },
+  { id: 'jazz', label: 'Джаз / Соул' },
+  { id: 'classical', label: 'Классика' },
+  { id: 'acoustic', label: 'Акустика' },
+];
+
+const VIBE_OPTIONS: { id: string; label: string }[] = [
+  { id: 'all', label: 'Любой характер' },
+  { id: 'chill', label: 'Спокойный' },
+  { id: 'drive', label: 'Драйвовый' },
+  { id: 'dark', label: 'Мрачный / Ночной' },
+  { id: 'nostalgic', label: 'Ностальгический' },
+  { id: 'atmospheric', label: 'Атмосферный' },
+];
 
 interface HomeViewProps {
   t: TranslationDict;
@@ -28,6 +50,8 @@ interface HomeViewProps {
   playlists: Playlist[];
   mood: MoodFilter;
   onMoodChange: (mood: MoodFilter) => void;
+  waveFilters: WaveFilters;
+  onWaveFiltersChange: (next: WaveFilters) => void;
   currentTrack: Track | null;
   isPlaying: boolean;
   likedIds: Set<string>;
@@ -44,6 +68,8 @@ interface HomeViewProps {
   onDownloadToDisk: (track: Track) => void;
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
   onDeleteLocalTrack: (trackId: string) => void;
+  onEditTrack?: (track: Track) => void;
+  onBatchEditTracks?: (tracks: Track[]) => void;
   onCreatePlaylistWithTrack: (trackId: string) => void;
   onImportFiles: () => void;
 }
@@ -60,6 +86,8 @@ export function HomeView({
   playlists,
   mood,
   onMoodChange,
+  waveFilters,
+  onWaveFiltersChange,
   currentTrack,
   isPlaying,
   likedIds,
@@ -76,11 +104,22 @@ export function HomeView({
   onDownloadToDisk,
   onAddToPlaylist,
   onDeleteLocalTrack,
+  onEditTrack,
+  onBatchEditTracks,
   onCreatePlaylistWithTrack,
   onImportFiles,
 }: HomeViewProps) {
-  const savedTracksFiltered = mood === 'all' ? tracks : tracks.filter((tr) => tr.mood === mood);
+  const savedTracksFiltered = tracks.filter((tr) => matchesWaveFilters(tr, mood, waveFilters));
   const displayedTracks = waveSource === 'internet' ? internetWaveTracks : savedTracksFiltered;
+  const hasActiveWaveFilters =
+    mood !== 'all' ||
+    waveFilters.genre !== 'all' ||
+    waveFilters.vibe !== 'all' ||
+    waveFilters.russianOnly;
+  const resetWaveFilters = () => {
+    onMoodChange('all');
+    onWaveFiltersChange({ genre: 'all', vibe: 'all', russianOnly: false });
+  };
 
   const isWavePlaying =
     isPlaying &&
@@ -97,10 +136,10 @@ export function HomeView({
   const trackById = new Map(tracks.map((tr) => [tr.id, tr]));
 
   return (
-    <div className="max-w-[1240px] mx-auto px-6 lg:px-8 py-6 pb-12">
+    <div className="max-w-[1240px] mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 pb-10 sm:pb-12">
       {/* Hero: «Моя волна» with source toggle (Internet / Downloaded & Saved) */}
       <section
-        className="relative rounded-2xl border border-[var(--v-border)] bg-[var(--v-surface)] p-7 lg:p-9 overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-8"
+        className="relative rounded-2xl border border-[var(--v-border)] bg-[var(--v-surface)] p-4 sm:p-7 lg:p-9 overflow-hidden flex flex-col md:flex-row md:items-center justify-between gap-5 md:gap-8"
         style={{
           backgroundImage: `radial-gradient(ellipse 65% 110% at 85% 50%, ${heroAccent}44, transparent 70%)`,
         }}
@@ -138,11 +177,11 @@ export function HomeView({
               }`}
             >
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              <span>{t.waveSourceSaved}</span>
+              <span>Локальная волна</span>
             </button>
           </div>
 
-          <h1 className="text-[36px] lg:text-[44px] font-extrabold tracking-tight text-[var(--v-text)] leading-[1.08] text-balance">
+          <h1 className="text-[clamp(1.75rem,4vw,2.75rem)] font-extrabold tracking-tight text-[var(--v-text)] leading-[1.08] text-balance">
             {t.myWave}
           </h1>
           <p className="mt-2.5 text-[15px] text-[var(--v-text-muted)] leading-relaxed max-w-xl">
@@ -208,6 +247,67 @@ export function HomeView({
                 </button>
               ))}
             </div>
+          </div>
+
+          {/* Wave filters: Genre, Vibe, Russian-only */}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--v-text-muted)]">
+              <span className="shrink-0">Жанр</span>
+              <select
+                value={waveFilters.genre}
+                onChange={(e) => onWaveFiltersChange({ ...waveFilters, genre: e.target.value })}
+                aria-label="Жанр"
+                className="h-8 px-2.5 rounded-lg bg-[var(--v-surface-alt)] border border-[var(--v-border)] text-[12.5px] font-medium text-[var(--v-text)] focus:border-[var(--v-accent)] focus:outline-none"
+              >
+                {GENRE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--v-text-muted)]">
+              <span className="shrink-0">Характер</span>
+              <select
+                value={waveFilters.vibe}
+                onChange={(e) => onWaveFiltersChange({ ...waveFilters, vibe: e.target.value })}
+                aria-label="Характер"
+                className="h-8 px-2.5 rounded-lg bg-[var(--v-surface-alt)] border border-[var(--v-border)] text-[12.5px] font-medium text-[var(--v-text)] focus:border-[var(--v-accent)] focus:outline-none"
+              >
+                {VIBE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={waveFilters.russianOnly}
+              onClick={() =>
+                onWaveFiltersChange({ ...waveFilters, russianOnly: !waveFilters.russianOnly })
+              }
+              className={`h-8 px-3 rounded-lg border text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                waveFilters.russianOnly
+                  ? 'bg-[var(--v-accent)]/20 border-[var(--v-accent)] text-[var(--v-accent)]'
+                  : 'bg-[var(--v-surface-alt)] border-[var(--v-border)] text-[var(--v-text-muted)] hover:text-[var(--v-text)]'
+              }`}
+            >
+              <span>Только русские песни</span>
+            </button>
+
+            {hasActiveWaveFilters && (
+              <button
+                type="button"
+                onClick={resetWaveFilters}
+                className="h-8 px-2.5 rounded-lg text-[12px] text-[var(--v-text-muted)] hover:text-[var(--v-text)] hover:bg-[var(--v-hover)] transition-colors"
+              >
+                Сбросить фильтры
+              </button>
+            )}
           </div>
         </div>
 
@@ -399,6 +499,15 @@ export function HomeView({
               >
                 {t.waveSourceSaved}
               </button>
+              {hasActiveWaveFilters && (
+                <button
+                  type="button"
+                  onClick={resetWaveFilters}
+                  className="h-10 px-4 rounded-lg border border-[var(--v-border)] hover:bg-[var(--v-hover)] text-[var(--v-text)] text-[13.5px] font-medium"
+                >
+                  Сбросить фильтры
+                </button>
+              )}
             </div>
           </div>
         ) : (
@@ -417,11 +526,17 @@ export function HomeView({
             onDownloadToDisk={onDownloadToDisk}
             onAddToPlaylist={onAddToPlaylist}
             onDeleteLocalTrack={onDeleteLocalTrack}
+            onEditTrack={onEditTrack}
+            onBatchEditTracks={onBatchEditTracks}
             onCreatePlaylistWithTrack={onCreatePlaylistWithTrack}
-            emptyTitle={t.emptySavedWaveTitle}
-            emptyDescription={t.emptySavedWaveDesc}
-            emptyActionLabel={t.addFilesBtn}
-            onEmptyAction={onImportFiles}
+            emptyTitle={hasActiveWaveFilters && tracks.length > 0 ? 'По выбранным фильтрам треки не найдены' : t.emptySavedWaveTitle}
+            emptyDescription={
+              hasActiveWaveFilters && tracks.length > 0
+                ? 'Попробуйте ослабить жанр, настроение, характер или отключить фильтр русских песен.'
+                : t.emptySavedWaveDesc
+            }
+            emptyActionLabel={hasActiveWaveFilters && tracks.length > 0 ? 'Сбросить фильтры' : t.addFilesBtn}
+            onEmptyAction={hasActiveWaveFilters && tracks.length > 0 ? resetWaveFilters : onImportFiles}
           />
         )}
       </section>

@@ -8,6 +8,7 @@ import type {
   OnlineSourceFilter,
   SourceHealthResult,
   Track,
+  WaveFilters,
 } from '../types/audio';
 
 const AUDIUS_API = 'https://discoveryprovider.audius.co/v1';
@@ -669,8 +670,7 @@ async function resolveArchiveItem(
       if (!f.name) return false;
       const size = Number(f.size) || 0;
       if (size > 0 && size < 40_000) return false;
-      if (/\.(flac)$/i.test(f.name)) return size === 0 || size <= 55 * 1024 * 1024;
-      if (/\.(mp3|ogg|m4a)$/i.test(f.name)) return size === 0 || size <= 25 * 1024 * 1024;
+      if (/\.(flac|mp3|ogg|m4a)$/i.test(f.name)) return true;
       return false;
     });
 
@@ -824,7 +824,6 @@ async function fetchWikimediaAudio(query: string, limit = 6, mood: MoodTag = 'ca
         : mime.includes('mpeg')
           ? 'MP3'
           : 'OGG';
-    if (info.size && info.size > 40 * 1024 * 1024) continue;
     tracks.push({
       id: `online-wikimedia-${p.pageid}`,
       title: rawName,
@@ -1345,6 +1344,190 @@ function shuffleList<T>(arr: T[]): T[] {
 export interface SearchMusicOptions {
   disabledProviders?: OnlineProvider[];
   customSources?: CustomMusicSource[];
+  waveFilters?: WaveFilters;
+}
+
+const CYRILLIC_RE = /[\u0400-\u04FF]/;
+
+const WAVE_VIBE_QUERIES: Record<string, string> = {
+  all: '',
+  chill: 'chill relaxing',
+  drive: 'drive upbeat',
+  dark: 'dark moody',
+  nostalgic: 'retro nostalgic',
+  atmospheric: 'atmospheric dreamy',
+};
+
+const WAVE_GENRE_MATCH: Record<string, string[]> = {
+  all: [],
+  electronic: ['electronic', 'synth', 'house', 'techno', 'edm', 'электрон', 'ambient', 'trance'],
+  rock: ['rock', 'indie', 'alt', 'рок', 'punk', 'metal', 'guitar'],
+  pop: ['pop', 'поп', 'synthpop', 'dance'],
+  hiphop: ['hip-hop', 'hip hop', 'rap', 'рэп', 'trap', 'beat', 'хип-хоп'],
+  lofi: ['lo-fi', 'lofi', 'chillhop', 'beats', 'study'],
+  jazz: ['jazz', 'soul', 'funk', 'blues', 'джаз', 'блюз'],
+  classical: ['classical', 'piano', 'orchestra', 'classic', 'класс', 'фортепиано'],
+  acoustic: ['acoustic', 'folk', 'акуст', 'фолк', 'singer'],
+};
+
+const WAVE_VIBE_MATCH: Record<string, string[]> = {
+  all: [],
+  chill: ['chill', 'calm', 'relax', 'soft', 'lofi', 'ambient', 'спокой'],
+  drive: ['drive', 'energy', 'upbeat', 'dance', 'fast', 'power', 'энерг', 'драйв'],
+  dark: ['dark', 'night', 'moody', 'noir', 'deep', 'ноч', 'мрач'],
+  nostalgic: ['retro', '80s', '90s', 'synthwave', 'vintage', 'ностальг'],
+  atmospheric: ['atmospheric', 'dream', 'space', 'cinematic', 'ambient', 'атмосф'],
+};
+
+export function isRussianTrack(track: Track): boolean {
+  const hay = `${track.title} ${track.artist} ${track.album} ${track.genre ?? ''} ${(track.customTags ?? []).join(' ')} ${track.comment ?? ''}`;
+  if (CYRILLIC_RE.test(hay)) return true;
+  const lower = hay.toLowerCase();
+  if (/\b(?:russian|russk|русск|russia|ru)\b/i.test(lower)) return true;
+  if (track.sourceDomain && /\.ru$/i.test(track.sourceDomain)) return true;
+  return false;
+}
+
+export function matchesWaveFilters(track: Track, mood: MoodFilter, filters?: WaveFilters): boolean {
+  if (mood !== 'all' && track.mood !== mood) return false;
+  if (!filters) return true;
+  if (filters.russianOnly && !isRussianTrack(track)) return false;
+
+  const meta = `${track.title} ${track.artist} ${track.album} ${track.genre ?? ''} ${(track.customTags ?? []).join(' ')} ${track.comment ?? ''}`.toLowerCase();
+
+  if (filters.genre && filters.genre !== 'all') {
+    const kws = WAVE_GENRE_MATCH[filters.genre] ?? [filters.genre.toLowerCase()];
+    if (!kws.some((kw) => meta.includes(kw))) return false;
+  }
+
+  if (filters.vibe && filters.vibe !== 'all') {
+    const kws = WAVE_VIBE_MATCH[filters.vibe] ?? [filters.vibe.toLowerCase()];
+    if (!kws.some((kw) => meta.includes(kw))) return false;
+  }
+
+  return true;
+}
+
+function normalizeMatchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\((?:feat|ft|featuring|official|lyric|lyrics|remaster|remastered|remix|mix|edit|audio|video|hd|hq|live|acoustic|version|radio edit|explicit|clean|prod\.?|extended|club|original)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/\s*[-–—]\s*(?:remaster(?:ed)?|remix|radio edit|live|acoustic|extended mix|original mix|version|explicit|clean|official.*|audio|video).*$/gi, ' ')
+    .replace(/\b(?:feat|ft|featuring)\.?\s+[^,&()\[\]-]+/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function textBigrams(s: string): Set<string> {
+  const compact = s.replace(/\s+/g, ' ').trim();
+  const out = new Set<string>();
+  if (compact.length < 2) {
+    if (compact) out.add(compact);
+    return out;
+  }
+  for (let i = 0; i < compact.length - 1; i++) {
+    out.add(compact.slice(i, i + 2));
+  }
+  return out;
+}
+
+function diceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const setA = textBigrams(a);
+  const setB = textBigrams(b);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let overlap = 0;
+  for (const bg of setA) {
+    if (setB.has(bg)) overlap += 1;
+  }
+  return (2 * overlap) / (setA.size + setB.size);
+}
+
+function trackQualityScore(t: Track): number {
+  let q = 0;
+  if (t.format === 'FLAC') q += 100;
+  else if (t.format === 'WAV') q += 85;
+  else if (t.format === 'M4A' || t.format === 'OPUS' || t.format === 'OGG') q += 35;
+  else if (t.format === 'MP3' || t.format === 'AAC') q += 20;
+  if (t.bitrateKbps) q += Math.min(40, t.bitrateKbps / 16);
+  if (t.sampleRate && t.sampleRate > 44100) q += 10;
+  if (t.bitDepth && t.bitDepth >= 24) q += 10;
+  if (!t.isPreview) q += 30;
+  if (t.coverUrl) q += 4;
+  return q;
+}
+
+function rankAndDedupeSearchResults(tracks: Track[], rawQuery: string): Track[] {
+  const qNorm = normalizeMatchText(rawQuery);
+  const qTokens = qNorm ? qNorm.split(' ').filter(Boolean) : [];
+
+  // Deduplicate by normalized artist + title, keeping highest-quality version
+  const deduped = new Map<string, Track>();
+  for (const tr of tracks) {
+    const key = tr.isLive
+      ? `live|${tr.id}`
+      : `${normalizeMatchText(tr.artist)}|${normalizeMatchText(tr.title)}`;
+    const existing = deduped.get(key);
+    if (!existing) {
+      deduped.set(key, tr);
+    } else if (trackQualityScore(tr) > trackQualityScore(existing)) {
+      deduped.set(key, tr);
+    }
+  }
+
+  const unique = Array.from(deduped.values());
+  if (!qNorm) return unique;
+
+  const scored = unique.map((tr) => {
+    const tNorm = normalizeMatchText(tr.title);
+    const aNorm = normalizeMatchText(tr.artist);
+    const combo = `${aNorm} ${tNorm}`.trim();
+    const comboRev = `${tNorm} ${aNorm}`.trim();
+
+    let relevance = 0;
+    if (tNorm === qNorm || aNorm === qNorm || combo === qNorm || comboRev === qNorm) {
+      relevance += 160;
+    } else if (tNorm.startsWith(qNorm) || aNorm.startsWith(qNorm)) {
+      relevance += 100;
+    } else if (tNorm.includes(qNorm) || aNorm.includes(qNorm) || combo.includes(qNorm)) {
+      relevance += 75;
+    }
+
+    if (qTokens.length > 0) {
+      let matched = 0;
+      for (const tok of qTokens) {
+        if (combo.includes(tok)) {
+          matched += 1;
+          relevance += tNorm.includes(tok) ? 14 : 10;
+        }
+      }
+      if (matched === qTokens.length) relevance += 35;
+      else if (matched > 0) relevance += (matched / qTokens.length) * 18;
+    }
+
+    const fuzzy = Math.max(
+      diceSimilarity(qNorm, tNorm),
+      diceSimilarity(qNorm, aNorm),
+      diceSimilarity(qNorm, combo),
+      diceSimilarity(qNorm, comboRev),
+    );
+    if (fuzzy >= 0.45) relevance += fuzzy * 55;
+
+    const total = relevance > 0 ? relevance + trackQualityScore(tr) * 0.28 : 0;
+    return { tr, relevance, total };
+  });
+
+  const relevant = scored.filter((s) => s.relevance > 0);
+  relevant.sort((a, b) => b.total - a.total);
+  return relevant.map((s) => s.tr);
+}
+
+function unwrapSettledTracks(settled: PromiseSettledResult<Track[]>[]): Track[][] {
+  return settled.map((r) => (r.status === 'fulfilled' && Array.isArray(r.value) ? r.value : []));
 }
 
 export async function searchOnlineMusic(
@@ -1358,10 +1541,10 @@ export async function searchOnlineMusic(
 
   if (source === 'custom') {
     if (customEnabled.length === 0) return [];
-    const results = await Promise.all(
-      customEnabled.map((src) => fetchCustomSourceTracks(src, q).catch(() => [])),
+    const results = unwrapSettledTracks(
+      await Promise.allSettled(customEnabled.map((src) => fetchCustomSourceTracks(src, q))),
     );
-    return mergeRoundRobin(results);
+    return rankAndDedupeSearchResults(mergeRoundRobin(results), q);
   }
 
   const canUse = (id: OnlineProvider) =>
@@ -1383,49 +1566,48 @@ export async function searchOnlineMusic(
     if (source === 'itunes') return fetchItunesSearch('popular music', 24, 'focus');
 
     const tasks: Promise<Track[]>[] = [];
-    if (canUse('audius')) tasks.push(fetchAudiusTrending(undefined, 6, 'energy').catch(() => []));
-    if (canUse('deezer')) tasks.push(fetchDeezerChart(6, 'energy').catch(() => []));
-    if (canUse('jamendo')) tasks.push(fetchArchiveCollection('jamendo', 'electronic', 4, 'focus').catch(() => []));
-    if (canUse('hearthis')) tasks.push(fetchHearthisPopular(4, 'energy').catch(() => []));
+    if (canUse('audius')) tasks.push(fetchAudiusTrending(undefined, 6, 'energy'));
+    if (canUse('deezer')) tasks.push(fetchDeezerChart(6, 'energy'));
+    if (canUse('jamendo')) tasks.push(fetchArchiveCollection('jamendo', 'electronic', 4, 'focus'));
+    if (canUse('hearthis')) tasks.push(fetchHearthisPopular(4, 'energy'));
     if (canUse('radioparadise')) tasks.push(Promise.resolve(RADIO_PARADISE_CHANNELS.slice(0, 2)));
     if (canUse('nightride')) tasks.push(Promise.resolve(NIGHTRIDE_CHANNELS.slice(0, 2)));
     if (canUse('fip')) tasks.push(Promise.resolve(FIP_CHANNELS.slice(0, 2)));
     if (canUse('kexp')) tasks.push(Promise.resolve(KEXP_CHANNELS));
-    if (canUse('fma')) tasks.push(fetchArchiveCollection('fma', 'indie', 3, 'calm').catch(() => []));
-    if (canUse('archive')) tasks.push(fetchArchiveCollection('archive', 'ambient', 3, 'focus').catch(() => []));
-    if (canUse('wikimedia')) tasks.push(fetchWikimediaAudio('piano', 2, 'calm').catch(() => []));
-    if (canUse('radio')) tasks.push(fetchRadioSearch('record', 3, 'energy').catch(() => []));
-    if (canUse('itunes')) tasks.push(fetchItunesSearch('chill electronic', 5, 'focus').catch(() => []));
+    if (canUse('fma')) tasks.push(fetchArchiveCollection('fma', 'indie', 3, 'calm'));
+    if (canUse('archive')) tasks.push(fetchArchiveCollection('archive', 'ambient', 3, 'focus'));
+    if (canUse('wikimedia')) tasks.push(fetchWikimediaAudio('piano', 2, 'calm'));
+    if (canUse('radio')) tasks.push(fetchRadioSearch('record', 3, 'energy'));
+    if (canUse('itunes')) tasks.push(fetchItunesSearch('chill electronic', 5, 'focus'));
     for (const src of customEnabled) {
-      tasks.push(fetchCustomSourceTracks(src, '').catch(() => []));
+      tasks.push(fetchCustomSourceTracks(src, ''));
     }
-    const results = await Promise.all(tasks);
-    return mergeRoundRobin(results);
+    const results = unwrapSettledTracks(await Promise.allSettled(tasks));
+    return rankAndDedupeSearchResults(mergeRoundRobin(results), '');
   }
 
   const tasks: Promise<Track[]>[] = [];
-  if (canUse('audius')) tasks.push(fetchAudiusSearch(q, source === 'audius' ? 24 : 6).catch(() => []));
-  if (canUse('deezer')) tasks.push(fetchDeezerSearch(q, source === 'deezer' ? 24 : 6).catch(() => []));
-  if (canUse('jamendo')) tasks.push(fetchArchiveCollection('jamendo', q, source === 'jamendo' ? 10 : 4).catch(() => []));
-  if (canUse('hearthis')) tasks.push(fetchHearthisSearch(q, source === 'hearthis' ? 18 : 5).catch(() => []));
-  if (canUse('fma')) tasks.push(fetchArchiveCollection('fma', q, source === 'fma' ? 10 : 3).catch(() => []));
-  if (canUse('archive')) tasks.push(fetchArchiveCollection('archive', q, source === 'archive' ? 10 : 4).catch(() => []));
-  if (canUse('wikimedia')) tasks.push(fetchWikimediaAudio(q, source === 'wikimedia' ? 10 : 3).catch(() => []));
+  if (canUse('audius')) tasks.push(fetchAudiusSearch(q, source === 'audius' ? 24 : 8));
+  if (canUse('deezer')) tasks.push(fetchDeezerSearch(q, source === 'deezer' ? 24 : 8));
+  if (canUse('jamendo')) tasks.push(fetchArchiveCollection('jamendo', q, source === 'jamendo' ? 12 : 5));
+  if (canUse('hearthis')) tasks.push(fetchHearthisSearch(q, source === 'hearthis' ? 18 : 6));
+  if (canUse('fma')) tasks.push(fetchArchiveCollection('fma', q, source === 'fma' ? 10 : 4));
+  if (canUse('archive')) tasks.push(fetchArchiveCollection('archive', q, source === 'archive' ? 10 : 4));
+  if (canUse('wikimedia')) tasks.push(fetchWikimediaAudio(q, source === 'wikimedia' ? 10 : 3));
   if (canUse('radioparadise')) tasks.push(Promise.resolve(filterStaticChannels(RADIO_PARADISE_CHANNELS, q)));
   if (canUse('nightride')) tasks.push(Promise.resolve(filterStaticChannels(NIGHTRIDE_CHANNELS, q)));
   if (canUse('fip')) tasks.push(Promise.resolve(filterStaticChannels(FIP_CHANNELS, q)));
   if (canUse('kexp')) tasks.push(Promise.resolve(filterStaticChannels(KEXP_CHANNELS, q)));
-  if (canUse('radio')) tasks.push(fetchRadioSearch(q, source === 'radio' ? 18 : 4).catch(() => []));
-  if (canUse('itunes')) tasks.push(fetchItunesSearch(q, source === 'itunes' ? 24 : 6).catch(() => []));
+  if (canUse('radio')) tasks.push(fetchRadioSearch(q, source === 'radio' ? 18 : 4));
+  if (canUse('itunes')) tasks.push(fetchItunesSearch(q, source === 'itunes' ? 24 : 8));
   if (source === 'all') {
     for (const src of customEnabled) {
-      tasks.push(fetchCustomSourceTracks(src, q).catch(() => []));
+      tasks.push(fetchCustomSourceTracks(src, q));
     }
   }
 
-  const results = await Promise.all(tasks);
-  if (results.length === 1) return results[0] ?? [];
-  return mergeRoundRobin(results);
+  const results = unwrapSettledTracks(await Promise.allSettled(tasks));
+  return rankAndDedupeSearchResults(mergeRoundRobin(results), q);
 }
 
 export async function fetchInternetWave(
@@ -1435,83 +1617,108 @@ export async function fetchInternetWave(
 ): Promise<Track[]> {
   const tag: MoodTag = mood === 'all' ? 'focus' : mood;
   const spec = moodToQuery(mood);
+  const filters = options?.waveFilters;
   const disabled = new Set(options?.disabledProviders ?? []);
   const customEnabled = (options?.customSources ?? []).filter((s) => s.enabled);
 
+  const genreToken = filters?.genre && filters.genre !== 'all' ? filters.genre : '';
+  const vibeToken = filters?.vibe && filters.vibe !== 'all' ? (WAVE_VIBE_QUERIES[filters.vibe] ?? filters.vibe) : '';
+  const ruToken = filters?.russianOnly ? 'русская музыка' : '';
+  const queryParts = [ruToken, genreToken, vibeToken, mood !== 'all' ? spec.query : (!genreToken && !vibeToken && !ruToken ? spec.query : '')].filter(Boolean);
+  const waveQuery = queryParts.join(' ').trim() || spec.query;
+  const hasActiveFilters = Boolean(genreToken || vibeToken || filters?.russianOnly);
+
+  const finalize = (list: Track[]): Track[] => {
+    const deduped = rankAndDedupeSearchResults(list, '');
+    if (!filters?.russianOnly) return shuffleList(deduped);
+    return shuffleList(deduped.filter(isRussianTrack));
+  };
+
   if (source === 'custom') {
-    const results = await Promise.all(
-      customEnabled.map((src) => fetchCustomSourceTracks(src, '').catch(() => [])),
+    const results = unwrapSettledTracks(
+      await Promise.allSettled(customEnabled.map((src) => fetchCustomSourceTracks(src, hasActiveFilters ? waveQuery : ''))),
     );
-    return shuffleList(mergeRoundRobin(results));
+    return finalize(mergeRoundRobin(results));
   }
-  if (source === 'itunes') return shuffleList(await fetchItunesSearch(spec.query, 20, tag));
+  if (filters?.russianOnly && (source === 'radioparadise' || source === 'nightride' || source === 'fip' || source === 'kexp')) {
+    return finalize(await fetchRadioSearch('русское', 16, tag).catch(() => []));
+  }
+  if (source === 'itunes') return finalize(await fetchItunesSearch(waveQuery, filters?.russianOnly ? 30 : 20, tag));
   if (source === 'deezer') {
-    return shuffleList(
-      mood === 'all' ? await fetchDeezerChart(20, tag) : await fetchDeezerSearch(spec.query, 20, tag),
+    return finalize(
+      mood === 'all' && !hasActiveFilters
+        ? await fetchDeezerChart(20, tag)
+        : await fetchDeezerSearch(waveQuery, filters?.russianOnly ? 30 : 20, tag),
     );
   }
   if (source === 'hearthis') {
-    return shuffleList(
-      mood === 'all'
+    return finalize(
+      mood === 'all' && !hasActiveFilters
         ? await fetchHearthisPopular(16, tag)
-        : await fetchHearthisSearch(spec.query, 16, tag),
+        : await fetchHearthisSearch(waveQuery, filters?.russianOnly ? 24 : 16, tag),
     );
   }
-  if (source === 'jamendo') return shuffleList(await fetchArchiveCollection('jamendo', spec.query, 10, tag));
-  if (source === 'fma') return shuffleList(await fetchArchiveCollection('fma', spec.query, 10, tag));
-  if (source === 'archive') return shuffleList(await fetchArchiveCollection('archive', spec.query, 10, tag));
-  if (source === 'wikimedia') return shuffleList(await fetchWikimediaAudio(spec.query, 10, tag));
+  if (source === 'jamendo') return finalize(await fetchArchiveCollection('jamendo', waveQuery, 12, tag));
+  if (source === 'fma') return finalize(await fetchArchiveCollection('fma', waveQuery, 12, tag));
+  if (source === 'archive') return finalize(await fetchArchiveCollection('archive', waveQuery, 12, tag));
+  if (source === 'wikimedia') return finalize(await fetchWikimediaAudio(waveQuery, 12, tag));
   if (source === 'radioparadise') return RADIO_PARADISE_CHANNELS;
   if (source === 'nightride') return NIGHTRIDE_CHANNELS;
   if (source === 'fip') return FIP_CHANNELS;
   if (source === 'kexp') return KEXP_CHANNELS;
   if (source === 'radio') {
-    return shuffleList(await fetchRadioSearch(mood === 'all' ? 'chill' : spec.query.split(' ')[0], 16, tag));
+    return finalize(await fetchRadioSearch(filters?.russianOnly ? 'русское' : (genreToken || spec.query.split(' ')[0]), 16, tag));
   }
 
   if (source === 'all') {
     const tasks: Promise<Track[]>[] = [];
     if (!disabled.has('audius')) {
       tasks.push(
-        (mood === 'all'
+        mood === 'all' && !hasActiveFilters
           ? fetchAudiusTrending(undefined, 8, tag)
-          : fetchAudiusSearch(spec.query, 8, tag)
-        ).catch(() => []),
+          : fetchAudiusSearch(waveQuery, filters?.russianOnly ? 14 : 8, tag),
       );
     }
-    if (!disabled.has('jamendo')) tasks.push(fetchArchiveCollection('jamendo', spec.query, 4, tag).catch(() => []));
+    if (!disabled.has('jamendo')) tasks.push(fetchArchiveCollection('jamendo', waveQuery, 5, tag));
     if (!disabled.has('hearthis')) {
       tasks.push(
-        (mood === 'all'
+        mood === 'all' && !hasActiveFilters
           ? fetchHearthisPopular(5, tag)
-          : fetchHearthisSearch(spec.query, 5, tag)
-        ).catch(() => []),
+          : fetchHearthisSearch(waveQuery, filters?.russianOnly ? 10 : 5, tag),
       );
     }
-    if (!disabled.has('fma')) tasks.push(fetchArchiveCollection('fma', spec.query, 3, tag).catch(() => []));
-    if (!disabled.has('archive')) tasks.push(fetchArchiveCollection('archive', spec.query, 3, tag).catch(() => []));
+    if (!disabled.has('fma')) tasks.push(fetchArchiveCollection('fma', waveQuery, 4, tag));
+    if (!disabled.has('archive')) tasks.push(fetchArchiveCollection('archive', waveQuery, 4, tag));
     if (!disabled.has('deezer')) {
       tasks.push(
-        (mood === 'all'
-          ? fetchDeezerChart(5, tag)
-          : fetchDeezerSearch(spec.query, 5, tag)
-        ).catch(() => []),
+        mood === 'all' && !hasActiveFilters
+          ? fetchDeezerChart(6, tag)
+          : fetchDeezerSearch(waveQuery, filters?.russianOnly ? 14 : 6, tag),
       );
     }
-    if (!disabled.has('radioparadise')) tasks.push(Promise.resolve(RADIO_PARADISE_CHANNELS.slice(0, 1)));
-    if (!disabled.has('nightride')) tasks.push(Promise.resolve(NIGHTRIDE_CHANNELS.slice(0, 1)));
-    const combined = mergeRoundRobin(await Promise.all(tasks));
-    if (combined.length > 0) return shuffleList(combined);
-    return shuffleList(await fetchItunesSearch(spec.query, 18, tag).catch(() => []));
+    if (filters?.russianOnly && !disabled.has('itunes')) {
+      tasks.push(fetchItunesSearch(waveQuery, 16, tag));
+    }
+    if (!filters?.russianOnly && !disabled.has('radioparadise')) tasks.push(Promise.resolve(RADIO_PARADISE_CHANNELS.slice(0, 1)));
+    if (!filters?.russianOnly && !disabled.has('nightride')) tasks.push(Promise.resolve(NIGHTRIDE_CHANNELS.slice(0, 1)));
+    const combined = finalize(mergeRoundRobin(unwrapSettledTracks(await Promise.allSettled(tasks))));
+    if (combined.length > 0) return combined;
+    return finalize(await fetchItunesSearch(waveQuery, 20, tag).catch(() => []));
   }
 
   let list: Track[] = [];
   try {
     list =
-      mood === 'all'
+      mood === 'all' && !hasActiveFilters
         ? await fetchAudiusTrending(undefined, 20, tag)
-        : await fetchAudiusSearch(spec.query, 20, tag);
-    if (list.length < 6) {
+        : await fetchAudiusSearch(waveQuery, filters?.russianOnly ? 28 : 20, tag);
+    if (filters?.russianOnly && list.filter(isRussianTrack).length < 4) {
+      const extraRu = await Promise.allSettled([
+        fetchDeezerSearch(waveQuery, 20, tag),
+        fetchItunesSearch(waveQuery, 20, tag),
+      ]);
+      list = [...list, ...mergeRoundRobin(unwrapSettledTracks(extraRu))];
+    } else if (!hasActiveFilters && list.length < 6) {
       const extra = await fetchAudiusTrending(spec.genre, 16, tag).catch(() => []);
       const seen = new Set(list.map((t) => t.id));
       for (const t of extra) {
@@ -1519,13 +1726,10 @@ export async function fetchInternetWave(
       }
     }
   } catch {
-    list = await fetchHearthisPopular(14, tag).catch(() => []);
-    if (list.length === 0) {
-      list = await fetchItunesSearch(spec.query, 18, tag).catch(() => []);
-    }
+    list = await fetchItunesSearch(waveQuery, 20, tag).catch(() => []);
   }
 
-  return shuffleList(list);
+  return finalize(list);
 }
 
 export async function downloadTrackAudioBlob(track: Track): Promise<Blob> {
@@ -1539,8 +1743,21 @@ export async function downloadTrackAudioBlob(track: Track): Promise<Blob> {
 
 function cleanSongTitle(title: string): string {
   return title
-    .replace(/\((?:feat|ft|official|lyric|remaster|mix|edit|audio|video|hd|hq)[^)]*\)/gi, '')
-    .replace(/\[[^\]]*\]/g, '')
+    .replace(/\((?:feat|ft|featuring|official|lyric|lyrics|remaster|remastered|remix|mix|edit|audio|video|hd|hq|live|acoustic|version|radio edit|explicit|clean|prod\.?|extended|club|original)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/\s*[-–—]\s*(?:remaster(?:ed)?|remix|radio edit|live|acoustic|extended mix|original mix|version|explicit|clean|official.*|audio|video).*$/gi, ' ')
+    .replace(/\b(?:feat|ft|featuring)\.?\s+[^,&()\[\]-]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanArtistName(artist: string): string {
+  return artist
+    .replace(/\((?:feat|ft|featuring|prod\.?)[^)]*\)/gi, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\s*(?:feat\.?|ft\.?|featuring|x|×|&|,|\/)\s+.*/i, '')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
@@ -1552,6 +1769,8 @@ export interface OnlineLyricsResult {
 }
 
 interface LrclibRecord {
+  artistName?: string;
+  trackName?: string;
   duration?: number;
   hasWordSync?: boolean;
   syncedLyrics?: string | null;
@@ -1704,24 +1923,80 @@ function recordToLyricsResult(item: LrclibRecord): OnlineLyricsResult | null {
   return null;
 }
 
-function pickBestLrclibRecord(list: LrclibRecord[], targetDuration?: number): LrclibRecord | null {
+function tokenOverlapRatio(target: string, candidate: string): number {
+  const tTokens = target.split(' ').filter(Boolean);
+  const cTokens = new Set(candidate.split(' ').filter(Boolean));
+  if (tTokens.length === 0 || cTokens.size === 0) return 0;
+  let hits = 0;
+  for (const tok of tTokens) {
+    if (cTokens.has(tok)) hits += 1;
+  }
+  return hits / tTokens.length;
+}
+
+function similarityScore(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  return Math.max(diceSimilarity(a, b), tokenOverlapRatio(a, b) * 0.92);
+}
+
+function matchesTrackStrict(
+  candidateArtist: string | undefined,
+  candidateTitle: string | undefined,
+  candidateDuration: number | undefined,
+  targetArtistNorm: string,
+  targetTitleNorm: string,
+  targetDuration?: number,
+): { ok: boolean; matchScore: number } {
+  if (!targetArtistNorm || !targetTitleNorm) return { ok: false, matchScore: 0 };
+  const cArtist = normalizeMatchText(candidateArtist ?? '');
+  const cTitle = normalizeMatchText(candidateTitle ?? '');
+  if (!cArtist || !cTitle) return { ok: false, matchScore: 0 };
+
+  const titleSim = similarityScore(targetTitleNorm, cTitle);
+  const artistSim = similarityScore(targetArtistNorm, cArtist);
+
+  if (titleSim < 0.72 || artistSim < 0.65) {
+    return { ok: false, matchScore: 0 };
+  }
+
+  let durBonus = 0;
+  if (targetDuration && targetDuration > 10 && candidateDuration && candidateDuration > 0) {
+    const diff = Math.abs(candidateDuration - targetDuration);
+    if (diff > 5) return { ok: false, matchScore: 0 };
+    durBonus = Math.max(0, 30 - diff * 5);
+  }
+
+  return { ok: true, matchScore: titleSim * 60 + artistSim * 40 + durBonus };
+}
+
+function pickBestLrclibRecord(
+  list: LrclibRecord[],
+  targetArtistNorm: string,
+  targetTitleNorm: string,
+  targetDuration?: number,
+): LrclibRecord | null {
   if (list.length === 0) return null;
-  const scored = list
-    .map((item) => {
-      let score = 0;
-      if (item.hasWordSync && item.lyricsfile) score += 100;
-      else if (item.syncedLyrics?.trim()) score += 50;
-      else if (item.plainLyrics?.trim()) score += 10;
-      if (targetDuration && targetDuration > 10 && item.duration) {
-        const diff = Math.abs(item.duration - targetDuration);
-        if (diff <= 2.5) score += 40;
-        else if (diff <= 6) score += 20;
-        else if (diff > 20) score -= 25;
-      }
-      return { item, score };
-    })
-    .sort((a, b) => b.score - a.score);
-  return scored[0]?.score > 0 ? scored[0].item : null;
+  const scored: { item: LrclibRecord; score: number }[] = [];
+  for (const item of list) {
+    const match = matchesTrackStrict(
+      item.artistName,
+      item.trackName,
+      item.duration,
+      targetArtistNorm,
+      targetTitleNorm,
+      targetDuration,
+    );
+    if (!match.ok) continue;
+    let score = match.matchScore;
+    if (item.hasWordSync && item.lyricsfile) score += 120;
+    else if (item.syncedLyrics?.trim()) score += 80;
+    else if (item.plainLyrics?.trim()) score += 15;
+    else continue;
+    scored.push({ item, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0]?.item ?? null;
 }
 
 export async function fetchLyricsOnlineMulti(
@@ -1730,7 +2005,13 @@ export async function fetchLyricsOnlineMulti(
   targetDuration?: number,
 ): Promise<OnlineLyricsResult | null> {
   const cleanedTitle = cleanSongTitle(title);
-  const cleanedArtist = artist.replace(/\s*(?:feat\.?|ft\.?|&|,).*/i, '').trim();
+  const cleanedArtist = cleanArtistName(artist);
+  const targetTitleNorm = normalizeMatchText(cleanedTitle || title);
+  const targetArtistNorm = normalizeMatchText(cleanedArtist || artist);
+
+  if (!targetArtistNorm || !targetTitleNorm) return null;
+
+  let bestFallbackPlain: OnlineLyricsResult | null = null;
 
   if (cleanedArtist && cleanedTitle) {
     try {
@@ -1739,25 +2020,18 @@ export async function fetchLyricsOnlineMulti(
       );
       if (exactRes.ok) {
         const item = (await exactRes.json()) as LrclibRecord;
-        const parsed = recordToLyricsResult(item);
-        if (parsed?.wordSynced) return parsed;
-        if (parsed?.synced && !targetDuration) return parsed;
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  const q = `${cleanedArtist || artist} ${cleanedTitle || title}`.trim();
-  if (q) {
-    try {
-      const res = await fetch(`${LRCLIB_SEARCH_API}?q=${encodeURIComponent(q)}`);
-      if (res.ok) {
-        const list = (await res.json()) as LrclibRecord[];
-        const best = pickBestLrclibRecord(list, targetDuration);
-        if (best) {
-          const parsed = recordToLyricsResult(best);
-          if (parsed) return parsed;
+        const match = matchesTrackStrict(
+          item.artistName ?? cleanedArtist,
+          item.trackName ?? cleanedTitle,
+          item.duration,
+          targetArtistNorm,
+          targetTitleNorm,
+          targetDuration,
+        );
+        if (match.ok) {
+          const parsed = recordToLyricsResult(item);
+          if (parsed?.synced) return parsed;
+          if (parsed && !bestFallbackPlain) bestFallbackPlain = parsed;
         }
       }
     } catch {
@@ -1765,15 +2039,37 @@ export async function fetchLyricsOnlineMulti(
     }
   }
 
-  if (cleanedArtist && cleanedTitle) {
+  const q = `${cleanedArtist} ${cleanedTitle}`.trim();
+  if (q) {
+    try {
+      const res = await fetch(`${LRCLIB_SEARCH_API}?q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const list = (await res.json()) as LrclibRecord[];
+        const best = pickBestLrclibRecord(list, targetArtistNorm, targetTitleNorm, targetDuration);
+        if (best) {
+          const parsed = recordToLyricsResult(best);
+          if (parsed?.synced) return parsed;
+          if (parsed && !bestFallbackPlain) bestFallbackPlain = parsed;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (bestFallbackPlain) return bestFallbackPlain;
+
+  // Fallback to Lyrics.ovh only when normalized artist & title are cleanly formed
+  if (cleanedArtist && cleanedTitle && targetArtistNorm.length >= 2 && targetTitleNorm.length >= 2) {
     try {
       const res = await fetch(
         `${LYRICS_OVH_API}/${encodeURIComponent(cleanedArtist)}/${encodeURIComponent(cleanedTitle)}`,
       );
       if (res.ok) {
         const data = (await res.json()) as { lyrics?: string };
-        if (data.lyrics?.trim()) {
-          return { lrc: data.lyrics.trim(), synced: false, wordSynced: false, source: 'lyrics.ovh' };
+        const text = data.lyrics?.trim() ?? '';
+        if (text.length >= 40) {
+          return { lrc: text, synced: false, wordSynced: false, source: 'lyrics.ovh' };
         }
       }
     } catch {

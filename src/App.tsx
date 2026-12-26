@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Minus, Search, Square, Upload, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Minus, PanelLeft, Search, Square, Upload, X } from 'lucide-react';
 import { CacheView } from './components/CacheView';
 import { EqualizerView } from './components/EqualizerView';
 import { HomeView } from './components/HomeView';
@@ -11,7 +11,11 @@ import { QueuePanel } from './components/QueuePanel';
 import { SearchView } from './components/SearchView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
-import { DEMO_TRACKS, INITIAL_PLAYLISTS } from './data/demoLibrary';
+import { readCustomFonts } from './components/ThemeEditor';
+import {
+  TrackMetadataEditor,
+  type BatchMetadataPatch,
+} from './components/TrackMetadataEditor';
 import { DEFAULT_EQ_SETTINGS } from './data/eqPresets';
 import {
   DEFAULT_STYLE_CONFIG,
@@ -37,18 +41,35 @@ import type {
   SearchScope,
   SourceHealthResult,
   Track,
+  TrackMetadataOverride,
+  TrackMetadataRecord,
   ViewId,
+  WaveFilters,
   WaveSource,
 } from './types/audio';
 import { VolnaAudioEngine } from './utils/audioEngine';
 import {
-  clearAudioCache,
-  deleteAudioBlob,
-  getAudioBlob,
-  getCacheStats,
-  putAudioBlob,
+  deleteTrackMetadata,
+  getAllTrackMetadata,
+  putTrackMetadata,
+  putTrackMetadataBatch,
 } from './utils/cacheDb';
-import { renderDemoTrackBlob } from './utils/demoSynth';
+import {
+  clearDownloadedTracks,
+  deleteDownloadedTrack,
+  getDownloadedTrackUrl,
+  getDownloadsStats,
+  openDownloadsFolder,
+  readDownloadedTrackBlob,
+  saveDownloadedTrack,
+} from './utils/diskStorage';
+import {
+  applyMetadataRecord,
+  captureOriginalSnapshot,
+  exportTrackWithTags,
+  getMediaMimeFromCoverUrl,
+  triggerBlobDownload,
+} from './utils/metadataEditor';
 import {
   detectAudioFormat,
   isLrcFile,
@@ -61,9 +82,31 @@ import {
   fetchInternetWave,
   fetchLyricsOnlineMulti,
   generateLyricsAi,
+  matchesWaveFilters,
   searchOnlineMusic,
   triggerDiskDownload,
 } from './utils/onlineMusic';
+import {
+  exportPlaylistJson,
+  exportPlaylistM3u,
+  matchPlaylistEntries,
+  parsePlaylistFile,
+} from './utils/playlistBackup';
+import {
+  GITHUB_RELEASES_FALLBACK_URL,
+  checkForAppUpdate,
+  getBundledAppVersion,
+  getCurrentAppVersion,
+  openExternalUrl,
+  type UpdateInfo,
+} from './utils/updateChecker';
+import {
+  getCustomBackgroundBlob,
+  getFontBlob,
+  injectGoogleFontStylesheet,
+  loadFontFaceFromBuffer,
+  setActiveUploadedBgCss,
+} from './utils/styleAssetsDb';
 import type { BeforeInstallPromptEvent } from './vite-env';
 
 const STORAGE_KEYS = {
@@ -84,6 +127,7 @@ const STORAGE_KEYS = {
   customStyles: 'volna_custom_styles_v1',
   disabledProviders: 'volna_disabled_providers_v1',
   customSources: 'volna_custom_sources_v1',
+  sidebarCollapsed: 'volna_sidebar_collapsed_v1',
 };
 
 const LOCAL_ACCENTS = ['#7A6340', '#4D5C66', '#6A5344', '#4B5E54', '#5A5468', '#8B6F3E'];
@@ -103,8 +147,50 @@ interface NavEntry {
   playlistId: string | null;
 }
 
+async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> {
+  const items = Array.from(dataTransfer.items ?? []);
+  const entries = items
+    .map((item) =>
+      typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null,
+    )
+    .filter((entry): entry is FileSystemEntry => entry !== null);
+
+  if (entries.length === 0) {
+    return Array.from(dataTransfer.files);
+  }
+
+  const collected: File[] = [];
+  const readEntry = async (entry: FileSystemEntry, depth: number): Promise<void> => {
+    if (depth > 8 || collected.length >= 2000) return;
+    if (entry.isFile) {
+      const file = await new Promise<File | null>((resolve) => {
+        (entry as FileSystemFileEntry).file(resolve, () => resolve(null));
+      });
+      if (file) collected.push(file);
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      let batch: FileSystemEntry[] = [];
+      do {
+        batch = await new Promise<FileSystemEntry[]>((resolve) => {
+          reader.readEntries(resolve, () => resolve([]));
+        });
+        for (const child of batch) {
+          await readEntry(child, depth + 1);
+          if (collected.length >= 2000) return;
+        }
+      } while (batch.length > 0);
+    }
+  };
+
+  for (const entry of entries) {
+    await readEntry(entry, 0);
+  }
+  return collected;
+}
+
 export function App() {
   const isElectron = Boolean(window.volnaDesktop?.isElectron);
+  const [minimizeToTray, setMinimizeToTray] = useState(true);
 
   // Settings & i18n
   const [language, setLanguage] = useState<LanguageCode>(() => {
@@ -146,18 +232,23 @@ export function App() {
   );
   const [sourceHealthMap, setSourceHealthMap] = useState<Record<string, SourceHealthResult>>({});
 
-  // Persisted collections
+  // Persisted collections (filter out any legacy demo items)
   const [localTracks, setLocalTracks] = useState<Track[]>(() =>
-    readJson<Track[]>(STORAGE_KEYS.localTracks, []),
+    readJson<Track[]>(STORAGE_KEYS.localTracks, []).filter(
+      (tr) => tr.source !== 'demo' && !tr.id.startsWith('demo-'),
+    ),
   );
   const [lyricsOverrides, setLyricsOverrides] = useState<Record<string, string>>(() =>
     readJson<Record<string, string>>(STORAGE_KEYS.lyricsOverrides, {}),
   );
   const [playlists, setPlaylists] = useState<Playlist[]>(() =>
-    readJson<Playlist[]>(STORAGE_KEYS.playlists, INITIAL_PLAYLISTS),
+    readJson<Playlist[]>(STORAGE_KEYS.playlists, []).map((pl) => ({
+      ...pl,
+      trackIds: pl.trackIds.filter((id) => !id.startsWith('demo-')),
+    })),
   );
   const [likedIdsList, setLikedIdsList] = useState<string[]>(() =>
-    readJson<string[]>(STORAGE_KEYS.liked, ['demo-rain-window', 'demo-tape-echo']),
+    readJson<string[]>(STORAGE_KEYS.liked, []).filter((id) => !id.startsWith('demo-')),
   );
   const [eqSettings, setEqSettings] = useState<EqSettings>(() =>
     readJson<EqSettings>(STORAGE_KEYS.eq, DEFAULT_EQ_SETTINGS),
@@ -165,6 +256,9 @@ export function App() {
   const [customPresets, setCustomPresets] = useState<EqPreset[]>(() =>
     readJson<EqPreset[]>(STORAGE_KEYS.presets, []),
   );
+  const [metadataMap, setMetadataMap] = useState<Record<string, TrackMetadataRecord>>({});
+  const [editorTracks, setEditorTracks] = useState<Track[]>([]);
+  const [editorOpen, setEditorOpen] = useState(false);
 
   // Online tracks pool (so currentTrack / likes / playlists can resolve streamed tracks)
   const [internetWaveTracks, setInternetWaveTracks] = useState<Track[]>([]);
@@ -180,13 +274,19 @@ export function App() {
   );
   const searchReqIdRef = useRef(0);
 
-  // Combined saved library (local imported + downloaded online + demo tracks)
+  // Combined saved library (local imported + downloaded online tracks)
+  // Merged with IndexedDB metadata overrides (covers, tags, gain, trim, accents)
   const savedTracks = useMemo<Track[]>(() => {
-    const merged = [...localTracks, ...DEMO_TRACKS];
-    return merged.map((tr) =>
-      lyricsOverrides[tr.id] !== undefined ? { ...tr, lrcText: lyricsOverrides[tr.id] } : tr,
-    );
-  }, [localTracks, lyricsOverrides]);
+    return localTracks.map((tr) => {
+      const withMeta = applyMetadataRecord(tr, metadataMap[tr.id]);
+      if (withMeta.hasCustomMetadata && metadataMap[tr.id]?.edited.lrcText !== undefined) {
+        return withMeta;
+      }
+      return lyricsOverrides[tr.id] !== undefined
+        ? { ...withMeta, lrcText: lyricsOverrides[tr.id] }
+        : withMeta;
+    });
+  }, [localTracks, lyricsOverrides, metadataMap]);
 
   // All known tracks (saved + live internet pools) for lookup
   const allKnownTracksMap = useMemo(() => {
@@ -203,7 +303,7 @@ export function App() {
         lyricsOverrides[tr.id] !== undefined ? { ...tr, lrcText: lyricsOverrides[tr.id] } : tr,
       );
     }
-    // Saved tracks override online entries with same ID (e.g. after downloading)
+    // Saved tracks override online entries with same ID (e.g. after downloading / editing)
     for (const tr of savedTracks) {
       map.set(tr.id, tr);
     }
@@ -257,21 +357,30 @@ export function App() {
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('off');
 
-  // Cache state
+  // Downloads state (disk-backed with no quota cap)
   const [cacheStats, setCacheStats] = useState<CacheStats>({
     count: 0,
     totalBytes: 0,
-    quotaBytes: 512 * 1024 * 1024,
     cachedIds: [],
   });
   const [cachingIds, setCachingIds] = useState<Set<string>>(new Set());
-  const [isCachingAll, setIsCachingAll] = useState(false);
   const cachedIds = useMemo(() => new Set(cacheStats.cachedIds), [cacheStats.cachedIds]);
+  const cachedIdsRef = useRef(cachedIds);
+  cachedIdsRef.current = cachedIds;
 
   // UI state
   const [mood, setMood] = useState<MoodFilter>('all');
+  const [waveFilters, setWaveFilters] = useState<WaveFilters>({
+    genre: 'all',
+    vibe: 'all',
+    russianOnly: false,
+  });
   const [searchQuery, setSearchQuery] = useState('');
   const [queueOpen, setQueueOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    readJson<boolean>(STORAGE_KEYS.sidebarCollapsed, false),
+  );
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [playlistModalOpen, setPlaylistModalOpen] = useState(false);
   const [editingPlaylist, setEditingPlaylist] = useState<Playlist | null>(null);
   const [pendingTrackForPlaylist, setPendingTrackForPlaylist] = useState<string | null>(null);
@@ -280,9 +389,36 @@ export function App() {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [searchingLyrics, setSearchingLyrics] = useState(false);
   const [generatingLyrics, setGeneratingLyrics] = useState(false);
+  const [lyricsNotFoundIds, setLyricsNotFoundIds] = useState<Set<string>>(() => new Set());
   const autoSearchedLyricsRef = useRef<Set<string>>(new Set());
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo>(() => ({
+    status: 'idle',
+    currentVersion: getBundledAppVersion(),
+    latestVersion: null,
+    releaseUrl: GITHUB_RELEASES_FALLBACK_URL,
+  }));
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.sidebarCollapsed, JSON.stringify(sidebarCollapsed));
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!mobileSidebarOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileSidebarOpen]);
+
+  const [sleepTimerMode, setSleepTimerMode] = useState<'off' | 'end' | number>('off');
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const sleepTimerModeRef = useRef<'off' | 'end' | number>('off');
+  sleepTimerModeRef.current = sleepTimerMode;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const playlistFileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((message: string) => {
@@ -291,13 +427,41 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const handleCheckUpdate = useCallback(
+    async (manual = false) => {
+      const currentVersion = await getCurrentAppVersion();
+      setUpdateInfo((prev) => ({ ...prev, status: 'checking', currentVersion }));
+      const result = await checkForAppUpdate(currentVersion);
+      setUpdateInfo(result);
+      if (result.status === 'outdated') {
+        if (manual) setUpdateDismissed(false);
+      } else if (manual) {
+        showToast(
+          result.status === 'up-to-date'
+            ? 'Установлена актуальная версия'
+            : result.error
+              ? `Не удалось проверить обновления: ${result.error}`
+              : 'Не удалось проверить обновления',
+        );
+      }
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    void handleCheckUpdate(false);
+    // Run once on startup
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const refreshCacheStats = useCallback(async () => {
-    const stats = await getCacheStats();
+    const stats = await getDownloadsStats();
     setCacheStats(stats);
   }, []);
 
   useEffect(() => {
     void refreshCacheStats();
+    void getAllTrackMetadata().then((map) => setMetadataMap(map));
   }, [refreshCacheStats]);
 
   // Persist settings & data
@@ -322,6 +486,30 @@ export function App() {
     localStorage.setItem(STORAGE_KEYS.style, JSON.stringify(styleConfig));
     applyStyleToDocument(styleConfig);
   }, [styleConfig]);
+
+  // Hydrate persisted custom fonts and uploaded background blob on startup
+  useEffect(() => {
+    const fonts = readCustomFonts();
+    for (const entry of fonts) {
+      if (entry.kind === 'google' && entry.url) {
+        injectGoogleFontStylesheet(entry.id, entry.url);
+      } else if (entry.kind === 'file') {
+        void getFontBlob(entry.id)
+          .then((rec) => {
+            if (rec) return loadFontFaceFromBuffer(rec.family, rec.buffer);
+          })
+          .catch(() => {});
+      }
+    }
+    if (styleConfig.hasUploadedBg) {
+      void getCustomBackgroundBlob()
+        .then((blob) => {
+          if (blob) setActiveUploadedBgCss(URL.createObjectURL(blob));
+        })
+        .catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.customStyles, JSON.stringify(customStyles));
@@ -371,13 +559,18 @@ export function App() {
 
   // Fetch Internet Wave tracks when mood or source changes
   const loadInternetWave = useCallback(
-    async (targetMood: MoodFilter, sourceOverride?: OnlineSourceFilter) => {
+    async (
+      targetMood: MoodFilter,
+      sourceOverride?: OnlineSourceFilter,
+      filtersOverride?: WaveFilters,
+    ) => {
       setInternetWaveLoading(true);
       setInternetWaveError(false);
       try {
         const list = await fetchInternetWave(targetMood, sourceOverride ?? defaultOnlineSource, {
           disabledProviders,
           customSources,
+          waveFilters: filtersOverride ?? waveFilters,
         });
         setInternetWaveTracks(list);
         if (list.length === 0) setInternetWaveError(true);
@@ -387,14 +580,14 @@ export function App() {
         setInternetWaveLoading(false);
       }
     },
-    [defaultOnlineSource, disabledProviders, customSources],
+    [defaultOnlineSource, disabledProviders, customSources, waveFilters],
   );
 
   useEffect(() => {
     if (waveSource === 'internet') {
-      void loadInternetWave(mood);
+      void loadInternetWave(mood, undefined, waveFilters);
     }
-  }, [waveSource, mood, loadInternetWave]);
+  }, [waveSource, mood, waveFilters, loadInternetWave]);
 
   // Debounced Internet Music Search
   const runOnlineSearch = useCallback(
@@ -475,17 +668,31 @@ export function App() {
         );
         if (result) {
           setLyricsOverrides((prev) => ({ ...prev, [track.id]: result.lrc }));
+          setLyricsNotFoundIds((prev) => {
+            if (!prev.has(track.id)) return prev;
+            const next = new Set(prev);
+            next.delete(track.id);
+            return next;
+          });
           if (!silent) {
             showToast(result.synced ? t.toastLyricsFoundOnline : t.toastLyricsPlainFound);
           }
-        } else if (!silent) {
-          showToast(t.lyricsNotFound);
+        } else {
+          setLyricsNotFoundIds((prev) => {
+            if (prev.has(track.id)) return prev;
+            const next = new Set(prev);
+            next.add(track.id);
+            return next;
+          });
+          if (!silent) {
+            showToast('Текст не найден');
+          }
         }
       } finally {
         setSearchingLyrics(false);
       }
     },
-    [showToast, t.toastLyricsFoundOnline, t.toastLyricsPlainFound, t.lyricsNotFound],
+    [showToast, t.toastLyricsFoundOnline, t.toastLyricsPlainFound],
   );
 
   // Server-side AI lyrics creation / LRC timing sync
@@ -504,6 +711,12 @@ export function App() {
           plainLyrics: mode === 'sync' ? track.lrcText : undefined,
         });
         setLyricsOverrides((prev) => ({ ...prev, [track.id]: lrc }));
+        setLyricsNotFoundIds((prev) => {
+          if (!prev.has(track.id)) return prev;
+          const next = new Set(prev);
+          next.delete(track.id);
+          return next;
+        });
         showToast(mode === 'sync' ? t.toastLyricsSynced : t.toastLyricsGenerated);
       } catch (err) {
         if (mode === 'sync' && track.lrcText) {
@@ -530,7 +743,6 @@ export function App() {
       autoFetchLyrics &&
       currentTrack &&
       !currentTrack.lrcText &&
-      currentTrack.source !== 'demo' &&
       !autoSearchedLyricsRef.current.has(currentTrack.id)
     ) {
       autoSearchedLyricsRef.current.add(currentTrack.id);
@@ -538,31 +750,75 @@ export function App() {
     }
   }, [activeView, autoFetchLyrics, currentTrack, handleFetchOnlineLyrics]);
 
-  // Load & play a track (from IndexedDB cache first, then demo synth or online stream URL)
+  const crossfadeSecRef = useRef(eqSettings.crossfadeSec ?? 0);
+  crossfadeSecRef.current = eqSettings.crossfadeSec ?? 0;
+  const crossfadeTriggeredForRef = useRef<string | null>(null);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+
+  // Load & play a track (supports gapless promotion & dual-deck crossfade)
   const loadAndPlayTrack = useCallback(
-    async (track: Track, autoPlay = true) => {
+    async (
+      track: Track,
+      autoPlay = true,
+      opts?: { crossfadeSec?: number; gapless?: boolean },
+    ) => {
       setIsLoadingAudio(true);
       setCurrentTrackId(track.id);
-      setCurrentTime(0);
+      crossfadeTriggeredForRef.current = null;
+      const startAt = track.trimStartSec && track.trimStartSec > 0 ? track.trimStartSec : 0;
+      pendingTrimStartRef.current = startAt > 0 ? startAt : null;
+      setCurrentTime(startAt);
       setDuration(track.duration);
 
+      const useCrossfade =
+        autoPlay && !track.isLive && (opts?.crossfadeSec ?? 0) > 0 && isPlayingRef.current;
+
       try {
-        const cachedBlob = await getAudioBlob(track.id);
-        if (cachedBlob) {
-          await engine.loadBlob(cachedBlob, autoPlay);
-          setHasLoadedSrc(true);
-          return;
+        if (!useCrossfade && opts?.gapless && startAt === 0) {
+          const promoted = await engine.promotePreloaded(track.id, autoPlay);
+          if (promoted) {
+            setHasLoadedSrc(true);
+            return;
+          }
         }
 
-        if (track.source === 'demo' && track.demoKey) {
-          const blob = await renderDemoTrackBlob(track.demoKey);
-          await engine.loadBlob(blob, autoPlay);
-          setHasLoadedSrc(true);
-          return;
+        if (cachedIdsRef.current.has(track.id)) {
+          const diskUrl = getDownloadedTrackUrl(track.id);
+          if (diskUrl) {
+            try {
+              if (useCrossfade) {
+                await engine.crossfadeTo({ key: track.id, url: diskUrl }, opts!.crossfadeSec!, startAt);
+                pendingTrimStartRef.current = null;
+              } else {
+                await engine.loadUrl(diskUrl, autoPlay);
+              }
+              setHasLoadedSrc(true);
+              return;
+            } catch {
+              // Fall back to reading blob (e.g. legacy IndexedDB-only entry)
+            }
+          }
+          const cachedBlob = await readDownloadedTrackBlob(track.id);
+          if (cachedBlob) {
+            if (useCrossfade) {
+              await engine.crossfadeTo({ key: track.id, blob: cachedBlob }, opts!.crossfadeSec!, startAt);
+              pendingTrimStartRef.current = null;
+            } else {
+              await engine.loadBlob(cachedBlob, autoPlay);
+            }
+            setHasLoadedSrc(true);
+            return;
+          }
         }
 
         if (track.streamUrl) {
-          await engine.loadUrl(track.streamUrl, autoPlay);
+          if (useCrossfade) {
+            await engine.crossfadeTo({ key: track.id, url: track.streamUrl }, opts!.crossfadeSec!, startAt);
+            pendingTrimStartRef.current = null;
+          } else {
+            await engine.loadUrl(track.streamUrl, autoPlay);
+          }
           setHasLoadedSrc(true);
           return;
         }
@@ -580,27 +836,37 @@ export function App() {
     [engine, showToast, t.toastCacheMissing, t.toastPlayError],
   );
 
-  const handleNext = useCallback(() => {
-    if (queue.length === 0) return;
-    if (shuffle && queue.length > 1) {
-      const candidates = queue.filter((tr) => tr.id !== currentTrackId);
-      const next = candidates[Math.floor(Math.random() * candidates.length)];
-      if (next) void loadAndPlayTrack(next, true);
-      return;
-    }
-    const idx = queue.findIndex((tr) => tr.id === currentTrackId);
-    if (idx === -1) {
-      void loadAndPlayTrack(queue[0], true);
-      return;
-    }
-    if (idx + 1 < queue.length) {
-      void loadAndPlayTrack(queue[idx + 1], true);
-    } else if (repeat === 'all') {
-      void loadAndPlayTrack(queue[0], true);
-    } else {
-      setIsPlaying(false);
-    }
-  }, [queue, shuffle, currentTrackId, repeat, loadAndPlayTrack]);
+  const handleNext = useCallback(
+    (autoTransition: unknown = false) => {
+      if (queue.length === 0) return;
+      const transitionOpts =
+        autoTransition === true
+          ? {
+              crossfadeSec: crossfadeSecRef.current > 0 ? crossfadeSecRef.current : undefined,
+              gapless: crossfadeSecRef.current === 0,
+            }
+          : undefined;
+      if (shuffle && queue.length > 1) {
+        const candidates = queue.filter((tr) => tr.id !== currentTrackId);
+        const next = candidates[Math.floor(Math.random() * candidates.length)];
+        if (next) void loadAndPlayTrack(next, true, transitionOpts);
+        return;
+      }
+      const idx = queue.findIndex((tr) => tr.id === currentTrackId);
+      if (idx === -1) {
+        void loadAndPlayTrack(queue[0], true, transitionOpts);
+        return;
+      }
+      if (idx + 1 < queue.length) {
+        void loadAndPlayTrack(queue[idx + 1], true, transitionOpts);
+      } else if (repeat === 'all') {
+        void loadAndPlayTrack(queue[0], true, transitionOpts);
+      } else {
+        setIsPlaying(false);
+      }
+    },
+    [queue, shuffle, currentTrackId, repeat, loadAndPlayTrack],
+  );
 
   const handlePrev = useCallback(() => {
     if (currentTime > 3) {
@@ -618,55 +884,241 @@ export function App() {
   handleNextRef.current = handleNext;
   const repeatRef = useRef(repeat);
   repeatRef.current = repeat;
+  const currentTrackRef = useRef<Track | null>(currentTrack);
+  currentTrackRef.current = currentTrack;
+  const pendingTrimStartRef = useRef<number | null>(null);
+
+  // Sync per-track ReplayGain / amplifier without interrupting playback
+  useEffect(() => {
+    engine.setTrackGain(currentTrack?.gainPercent ?? 100);
+  }, [currentTrack?.id, currentTrack?.gainPercent, engine]);
+
+  // Preload upcoming track on standby deck for gapless transition (or instant crossfade start)
+  useEffect(() => {
+    if (!currentTrack || shuffle || queue.length < 2) return;
+    const idx = queue.findIndex((tr) => tr.id === currentTrack.id);
+    if (idx === -1) return;
+    const nextTrack =
+      idx + 1 < queue.length ? queue[idx + 1] : repeat === 'all' ? queue[0] : null;
+    if (!nextTrack || nextTrack.id === currentTrack.id || nextTrack.isLive) return;
+
+    let cancelled = false;
+    const preload = async () => {
+      if (cachedIds.has(nextTrack.id)) {
+        const diskUrl = getDownloadedTrackUrl(nextTrack.id);
+        if (diskUrl) {
+          engine.preloadNextUrl(nextTrack.id, diskUrl);
+          return;
+        }
+        const blob = await readDownloadedTrackBlob(nextTrack.id);
+        if (!cancelled && blob) {
+          engine.preloadNextBlob(nextTrack.id, blob);
+        }
+      } else if (nextTrack.streamUrl) {
+        engine.preloadNextUrl(nextTrack.id, nextTrack.streamUrl);
+      }
+    };
+    void preload();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTrack?.id, queue, repeat, shuffle, cachedIds, engine]);
+
+  const lastTimeUpdateRef = useRef(0);
 
   useEffect(() => {
-    const audio = engine.element;
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
-    const onTimeUpdate = () => setCurrentTime(audio.currentTime);
-    const onLoadedMetadata = () => {
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        setDuration(audio.duration);
-      }
-    };
-    const onEnded = () => {
-      if (repeatRef.current === 'one') {
-        audio.currentTime = 0;
-        void engine.play();
-      } else {
-        handleNextRef.current();
-      }
-    };
+    engine.setEvents({
+      onPlay: () => setIsPlaying(true),
+      onPause: () => setIsPlaying(false),
+      onTimeUpdate: (time, dur) => {
+        const active = currentTrackRef.current;
+        const trimEnd = active?.trimEndSec;
+        const trimStart = active?.trimStartSec ?? 0;
+        const effectiveEnd =
+          trimEnd && trimEnd > trimStart + 0.5
+            ? trimEnd
+            : Number.isFinite(dur) && dur > 0
+              ? dur
+              : 0;
 
-    audio.addEventListener('play', onPlay);
-    audio.addEventListener('pause', onPause);
-    audio.addEventListener('timeupdate', onTimeUpdate);
-    audio.addEventListener('loadedmetadata', onLoadedMetadata);
-    audio.addEventListener('ended', onEnded);
+        if (trimEnd && trimEnd > trimStart + 0.5 && time >= trimEnd) {
+          if (sleepTimerModeRef.current === 'end') {
+            engine.pause();
+            engine.setSleepFade(1);
+            setSleepTimerMode('off');
+            setSleepRemainingSec(null);
+            showToast('Таймер сна: воспроизведение остановлено');
+            return;
+          }
+          if (repeatRef.current === 'one') {
+            engine.seek(trimStart);
+            void engine.play();
+          } else {
+            handleNextRef.current(true);
+          }
+          return;
+        }
 
+        if (sleepTimerModeRef.current === 'end' && active && !active.isLive && effectiveEnd > 0) {
+          const left = effectiveEnd - time;
+          if (left <= 5 && left > 0) {
+            engine.setSleepFade(left / 5);
+          }
+        }
+
+        const fade = crossfadeSecRef.current;
+        if (
+          active &&
+          !active.isLive &&
+          fade > 0 &&
+          sleepTimerModeRef.current !== 'end' &&
+          repeatRef.current !== 'one' &&
+          effectiveEnd > fade + 1.5 &&
+          time >= effectiveEnd - fade &&
+          crossfadeTriggeredForRef.current !== active.id
+        ) {
+          crossfadeTriggeredForRef.current = active.id;
+          handleNextRef.current(true);
+          return;
+        }
+
+        const now = performance.now();
+        if (now - lastTimeUpdateRef.current >= 120) {
+          lastTimeUpdateRef.current = now;
+          setCurrentTime(time);
+        }
+      },
+      onLoadedMetadata: (dur) => {
+        if (Number.isFinite(dur) && dur > 0) {
+          setDuration(dur);
+        }
+        const pendingStart = pendingTrimStartRef.current;
+        if (pendingStart !== null && pendingStart > 0 && Number.isFinite(dur)) {
+          if (pendingStart < dur - 0.5) {
+            engine.seek(pendingStart);
+            setCurrentTime(pendingStart);
+          }
+          pendingTrimStartRef.current = null;
+        }
+      },
+      onEnded: () => {
+        if (sleepTimerModeRef.current === 'end') {
+          engine.pause();
+          engine.setSleepFade(1);
+          setSleepTimerMode('off');
+          setSleepRemainingSec(null);
+          showToast('Таймер сна: воспроизведение остановлено');
+          return;
+        }
+        const trimStart = currentTrackRef.current?.trimStartSec ?? 0;
+        if (repeatRef.current === 'one') {
+          engine.seek(trimStart);
+          void engine.play();
+        } else {
+          handleNextRef.current(true);
+        }
+      },
+    });
     return () => {
-      audio.removeEventListener('play', onPlay);
-      audio.removeEventListener('pause', onPause);
-      audio.removeEventListener('timeupdate', onTimeUpdate);
-      audio.removeEventListener('loadedmetadata', onLoadedMetadata);
-      audio.removeEventListener('ended', onEnded);
+      engine.setEvents({});
     };
-  }, [engine]);
+  }, [engine, showToast]);
 
-  // Windows Media Session API
+  const handleSelectSleepTimer = useCallback(
+    (preset: 'off' | 'end' | 15 | 30 | 45 | 60) => {
+      engine.setSleepFade(1);
+      if (preset === 'off') {
+        setSleepTimerMode('off');
+        setSleepRemainingSec(null);
+        showToast('Таймер сна выключен');
+      } else if (preset === 'end') {
+        setSleepTimerMode('end');
+        setSleepRemainingSec(null);
+        showToast('Таймер сна: до конца трека');
+      } else {
+        setSleepTimerMode(Date.now() + preset * 60_000);
+        setSleepRemainingSec(preset * 60);
+        showToast(`Таймер сна: ${preset} мин`);
+      }
+    },
+    [engine, showToast],
+  );
+
+  // Live countdown + smooth 5s fade-out for timed sleep timer
+  useEffect(() => {
+    if (typeof sleepTimerMode !== 'number') return;
+    const timer = window.setInterval(() => {
+      const rem = Math.max(0, (sleepTimerMode - Date.now()) / 1000);
+      setSleepRemainingSec(Math.ceil(rem));
+      if (rem <= 5 && rem > 0) {
+        engine.setSleepFade(rem / 5);
+      } else if (rem <= 0) {
+        window.clearInterval(timer);
+        engine.pause();
+        engine.setSleepFade(1);
+        setSleepTimerMode('off');
+        setSleepRemainingSec(null);
+        showToast('Таймер сна: воспроизведение остановлено');
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [sleepTimerMode, engine, showToast]);
+
+  // Windows Media Session API — updates instantly when metadata/cover changes
   useEffect(() => {
     if (!('mediaSession' in navigator) || !currentTrack) return;
+    const mime = getMediaMimeFromCoverUrl(currentTrack.coverUrl);
     navigator.mediaSession.metadata = new MediaMetadata({
       title: currentTrack.title,
       artist: currentTrack.artist,
       album: currentTrack.album,
-      artwork: currentTrack.coverUrl ? [{ src: currentTrack.coverUrl }] : [],
+      artwork: currentTrack.coverUrl
+        ? [
+            {
+              src: currentTrack.coverUrl,
+              ...(mime ? { type: mime } : {}),
+            },
+          ]
+        : [],
     });
     navigator.mediaSession.setActionHandler('play', () => void engine.play());
     navigator.mediaSession.setActionHandler('pause', () => engine.pause());
     navigator.mediaSession.setActionHandler('previoustrack', handlePrev);
     navigator.mediaSession.setActionHandler('nexttrack', handleNext);
+    try {
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+          engine.seek(details.seekTime);
+          setCurrentTime(details.seekTime);
+        }
+      });
+    } catch {
+      // seekto unsupported on older environments
+    }
   }, [currentTrack, engine, handlePrev, handleNext]);
+
+  // Keep OS Media Session playback state in sync
+  useEffect(() => {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+  }, [isPlaying]);
+
+  // Keep OS Media Session playback progress in sync
+  useEffect(() => {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') {
+      return;
+    }
+    if (!currentTrack || !Number.isFinite(duration) || duration <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration,
+        playbackRate: 1,
+        position: Math.max(0, Math.min(duration, currentTime)),
+      });
+    } catch {
+      // Ignore unsupported states (e.g. live streams)
+    }
+  }, [currentTrack, currentTime, duration]);
 
   const handleTogglePlay = useCallback(() => {
     if (!currentTrack) {
@@ -744,9 +1196,7 @@ export function App() {
     const pool =
       waveSource === 'internet'
         ? internetWaveTracks
-        : mood === 'all'
-          ? savedTracks
-          : savedTracks.filter((tr) => tr.mood === mood);
+        : savedTracks.filter((tr) => matchesWaveFilters(tr, mood, waveFilters));
 
     if (pool.length === 0) return;
     if (isPlaying && pool.some((tr) => tr.id === currentTrackId)) {
@@ -759,9 +1209,9 @@ export function App() {
     }
     setQueue(pool);
     void loadAndPlayTrack(pool[0], true);
-  }, [waveSource, internetWaveTracks, mood, savedTracks, isPlaying, currentTrackId, hasLoadedSrc, engine, loadAndPlayTrack]);
+  }, [waveSource, internetWaveTracks, mood, waveFilters, savedTracks, isPlaying, currentTrackId, hasLoadedSrc, engine, loadAndPlayTrack]);
 
-  // Cache / Download into player library
+  // Download / remove from disk folder
   const handleToggleCache = useCallback(
     async (track: Track) => {
       if (cachedIds.has(track.id)) {
@@ -769,7 +1219,7 @@ export function App() {
           showToast(t.toastLocalKeptInCache);
           return;
         }
-        await deleteAudioBlob(track.id);
+        await deleteDownloadedTrack(track.id);
         await refreshCacheStats();
         showToast(`«${track.title}» ${t.toastRemovedFromCache}`);
         return;
@@ -777,23 +1227,18 @@ export function App() {
 
       setCachingIds((prev) => new Set(prev).add(track.id));
       try {
-        if (track.source === 'demo' && track.demoKey) {
-          const blob = await renderDemoTrackBlob(track.demoKey);
-          await putAudioBlob(track.id, blob);
-          await refreshCacheStats();
-          showToast(`«${track.title}» ${t.toastAddedToCache}`);
-        } else if (track.source === 'online' && track.streamUrl) {
+        if (track.source === 'online' && track.streamUrl) {
           if (track.isLive) {
             showToast(t.toastLiveNoDownload);
             return;
           }
           const blob = await downloadTrackAudioBlob(track);
-          await putAudioBlob(track.id, blob);
+          const savedSize = await saveDownloadedTrack(track.id, blob, track);
           // Permanently save metadata in localTracks so it appears in Library & Saved Wave
           const savedCopy: Track = {
             ...track,
             source: 'local',
-            fileSize: blob.size,
+            fileSize: savedSize,
             addedAt: Date.now(),
           };
           setLocalTracks((prev) =>
@@ -818,10 +1263,10 @@ export function App() {
       showToast,
       t.toastLocalKeptInCache,
       t.toastRemovedFromCache,
-      t.toastAddedToCache,
       t.toastDownloadedToLibrary,
       t.toastDownloadError,
       t.toastCacheError,
+      t.toastLiveNoDownload,
     ],
   );
 
@@ -833,13 +1278,9 @@ export function App() {
         return;
       }
       try {
-        let blob = await getAudioBlob(track.id);
-        if (!blob) {
-          if (track.source === 'demo' && track.demoKey) {
-            blob = await renderDemoTrackBlob(track.demoKey);
-          } else if (track.streamUrl) {
-            blob = await downloadTrackAudioBlob(track);
-          }
+        let blob = await readDownloadedTrackBlob(track.id);
+        if (!blob && track.streamUrl) {
+          blob = await downloadTrackAudioBlob(track);
         }
         if (!blob) throw new Error('No blob');
         triggerDiskDownload(blob, track);
@@ -851,27 +1292,16 @@ export function App() {
     [showToast, t.toastDiskSaved, t.toastDiskSaveError, t.toastLiveNoDownload],
   );
 
-  const handleCacheAll = useCallback(async () => {
-    const toCache = savedTracks.filter((tr) => !cachedIds.has(tr.id) && tr.source === 'demo' && tr.demoKey);
-    if (toCache.length === 0) return;
-    setIsCachingAll(true);
-    try {
-      for (const track of toCache) {
-        const blob = await renderDemoTrackBlob(track.demoKey!);
-        await putAudioBlob(track.id, blob);
-      }
-      await refreshCacheStats();
-      showToast(`${t.toastCachedCount}: ${t.formatTracks(toCache.length)}`);
-    } catch {
-      showToast(t.toastCacheError);
-    } finally {
-      setIsCachingAll(false);
+  const handleOpenDownloadsFolder = useCallback(async () => {
+    const res = await openDownloadsFolder();
+    if (!res.opened) {
+      showToast(res.dir ? `Папка загрузок: ${res.dir}` : 'Не удалось открыть папку загрузок');
     }
-  }, [savedTracks, cachedIds, refreshCacheStats, showToast, t]);
+  }, [showToast]);
 
   const handleClearCache = useCallback(async () => {
     const keepLocal = new Set(localTracks.map((tr) => tr.id));
-    await clearAudioCache(keepLocal);
+    await clearDownloadedTracks(keepLocal);
     await refreshCacheStats();
     showToast(keepLocal.size > 0 ? t.toastCacheClearedKept : t.toastCacheClearedAll);
   }, [localTracks, refreshCacheStats, showToast, t.toastCacheClearedKept, t.toastCacheClearedAll]);
@@ -953,7 +1383,7 @@ export function App() {
           addedAt: Date.now() + i,
         };
 
-        await putAudioBlob(id, file);
+        await saveDownloadedTrack(id, file, track);
         created.push(track);
       }
 
@@ -979,6 +1409,46 @@ export function App() {
     return () => off?.();
   }, [importFiles]);
 
+  // Electron tray preference sync
+  useEffect(() => {
+    if (!isElectron) return;
+    void window.volnaDesktop?.getMinimizeToTray?.().then((val) => {
+      if (typeof val === 'boolean') setMinimizeToTray(val);
+    });
+    const off = window.volnaDesktop?.onMinimizeToTrayChanged?.((val) => {
+      setMinimizeToTray(val);
+    });
+    return () => off?.();
+  }, [isElectron]);
+
+  const handleTogglePlayRef = useRef(handleTogglePlay);
+  handleTogglePlayRef.current = handleTogglePlay;
+  const handlePrevRef = useRef(handlePrev);
+  handlePrevRef.current = handlePrev;
+
+  // Electron global media hotkeys & tray menu actions
+  useEffect(() => {
+    const off = window.volnaDesktop?.onMediaAction?.((action) => {
+      if (action === 'playpause') handleTogglePlayRef.current();
+      else if (action === 'next') handleNextRef.current();
+      else if (action === 'prev') handlePrevRef.current();
+    });
+    return () => off?.();
+  }, []);
+
+  // Prevent browser default navigation when files/folders are dropped anywhere
+  useEffect(() => {
+    const prevent = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
+
   const handleDeleteLocalTrack = useCallback(
     async (trackId: string) => {
       setLocalTracks((prev) => prev.filter((tr) => tr.id !== trackId));
@@ -987,11 +1457,213 @@ export function App() {
       );
       setLikedIdsList((prev) => prev.filter((id) => id !== trackId));
       setQueue((prev) => prev.filter((tr) => tr.id !== trackId));
-      await deleteAudioBlob(trackId);
+      await deleteDownloadedTrack(trackId);
+      await deleteTrackMetadata(trackId);
+      setMetadataMap((prev) => {
+        if (!(trackId in prev)) return prev;
+        const next = { ...prev };
+        delete next[trackId];
+        return next;
+      });
       await refreshCacheStats();
       showToast(t.toastTrackDeleted);
     },
     [refreshCacheStats, showToast, t.toastTrackDeleted],
+  );
+
+  // Track Metadata Editor handlers (IndexedDB-backed, non-destructive originals)
+  const openEditTrack = useCallback((track: Track) => {
+    setEditorTracks([track]);
+    setEditorOpen(true);
+  }, []);
+
+  const openBatchEditTracks = useCallback((tracksToEdit: Track[]) => {
+    if (tracksToEdit.length === 0) return;
+    setEditorTracks(tracksToEdit);
+    setEditorOpen(true);
+  }, []);
+
+  const getRawBaseTrack = useCallback(
+    (trackId: string): Track | undefined => localTracks.find((tr) => tr.id === trackId),
+    [localTracks],
+  );
+
+  const handleSaveSingleMetadata = useCallback(
+    async (
+      track: Track,
+      override: TrackMetadataOverride,
+      options: { isLiked: boolean; playlistIds: string[] },
+    ) => {
+      const existing = metadataMap[track.id];
+      const baseTrack = getRawBaseTrack(track.id) ?? track;
+      const record: TrackMetadataRecord = {
+        id: track.id,
+        original: existing?.original ?? captureOriginalSnapshot(baseTrack),
+        edited: override,
+        updatedAt: Date.now(),
+      };
+      await putTrackMetadata(record);
+      setMetadataMap((prev) => ({ ...prev, [track.id]: record }));
+
+      // Sync lyrics override state so LyricsView & editor stay aligned
+      if (override.lrcText !== undefined) {
+        setLyricsOverrides((prev) => ({ ...prev, [track.id]: override.lrcText! }));
+      } else if (lyricsOverrides[track.id] !== undefined) {
+        setLyricsOverrides((prev) => {
+          const next = { ...prev };
+          delete next[track.id];
+          return next;
+        });
+      }
+
+      // Sync liked state
+      setLikedIdsList((prev) => {
+        const has = prev.includes(track.id);
+        if (options.isLiked && !has) return [...prev, track.id];
+        if (!options.isLiked && has) return prev.filter((id) => id !== track.id);
+        return prev;
+      });
+
+      // Sync playlist membership
+      const desired = new Set(options.playlistIds);
+      setPlaylists((prev) =>
+        prev.map((pl) => {
+          const has = pl.trackIds.includes(track.id);
+          const want = desired.has(pl.id);
+          if (want && !has) return { ...pl, trackIds: [...pl.trackIds, track.id] };
+          if (!want && has) {
+            return { ...pl, trackIds: pl.trackIds.filter((id) => id !== track.id) };
+          }
+          return pl;
+        }),
+      );
+
+      // Update queue entries immediately so QueuePanel reflects new metadata without reload
+      setQueue((prev) =>
+        prev.map((item) => (item.id === track.id ? applyMetadataRecord(baseTrack, record) : item)),
+      );
+
+      showToast('Метаданные сохранены');
+    },
+    [getRawBaseTrack, lyricsOverrides, metadataMap, showToast],
+  );
+
+  const handleSaveBatchMetadata = useCallback(
+    async (tracksToEdit: Track[], patch: BatchMetadataPatch) => {
+      const now = Date.now();
+      const updatedRecords: TrackMetadataRecord[] = [];
+      for (const tr of tracksToEdit) {
+        const existing = metadataMap[tr.id];
+        const baseTrack = getRawBaseTrack(tr.id) ?? tr;
+        const edited: TrackMetadataOverride = {
+          ...(existing?.edited ?? {}),
+          updatedAt: now,
+        };
+        if (patch.applyArtist && patch.artist !== undefined) edited.artist = patch.artist;
+        if (patch.applyAlbum && patch.album !== undefined) edited.album = patch.album;
+        if (patch.applyAlbumArtist) edited.albumArtist = patch.albumArtist;
+        if (patch.applyYear) edited.year = patch.year;
+        if (patch.applyGenre) edited.genre = patch.genre;
+        if (patch.applyMood && patch.mood) edited.mood = patch.mood;
+        if (patch.applyRating) edited.rating = patch.rating;
+        if (patch.applyComment) edited.comment = patch.comment;
+        if (patch.applyCustomTags) edited.customTags = patch.customTags;
+        if (patch.applyGain && patch.gainPercent !== undefined) {
+          edited.gainPercent = patch.gainPercent;
+        }
+        if (patch.applyCover && patch.coverDataUrl) {
+          edited.coverDataUrl = patch.coverDataUrl;
+          edited.coverResetToNone = false;
+          if (patch.dynamicAccent !== undefined) edited.dynamicAccent = patch.dynamicAccent;
+          if (patch.accentColor) edited.accentColor = patch.accentColor;
+        }
+
+        updatedRecords.push({
+          id: tr.id,
+          original: existing?.original ?? captureOriginalSnapshot(baseTrack),
+          edited,
+          updatedAt: now,
+        });
+      }
+
+      await putTrackMetadataBatch(updatedRecords);
+      setMetadataMap((prev) => {
+        const next = { ...prev };
+        for (const rec of updatedRecords) next[rec.id] = rec;
+        return next;
+      });
+      setQueue((prev) =>
+        prev.map((item) => {
+          const rec = updatedRecords.find((r) => r.id === item.id);
+          if (!rec) return item;
+          const base = getRawBaseTrack(item.id) ?? item;
+          return applyMetadataRecord(base, rec);
+        }),
+      );
+      showToast(`Обновлено треков: ${updatedRecords.length}`);
+    },
+    [getRawBaseTrack, metadataMap, showToast],
+  );
+
+  const handleResetTrackMetadata = useCallback(
+    async (track: Track) => {
+      const existing = metadataMap[track.id];
+      const baseTrack = getRawBaseTrack(track.id);
+      await deleteTrackMetadata(track.id);
+      setMetadataMap((prev) => {
+        const next = { ...prev };
+        delete next[track.id];
+        return next;
+      });
+      if (existing?.original?.lrcText !== undefined) {
+        setLyricsOverrides((prev) => ({ ...prev, [track.id]: existing.original.lrcText! }));
+      } else {
+        setLyricsOverrides((prev) => {
+          if (!(track.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[track.id];
+          return next;
+        });
+      }
+      if (baseTrack) {
+        setQueue((prev) => prev.map((item) => (item.id === track.id ? baseTrack : item)));
+        setEditorTracks([baseTrack]);
+      }
+      showToast('Изменения сброшены к оригиналу');
+    },
+    [getRawBaseTrack, metadataMap, showToast],
+  );
+
+  const handleExportTaggedTrack = useCallback(
+    async (track: Track, previewOverride?: TrackMetadataOverride) => {
+      let blob = await readDownloadedTrackBlob(track.id);
+      if (!blob && track.streamUrl) {
+        blob = await downloadTrackAudioBlob(track);
+      }
+      if (!blob) {
+        return {
+          tagged: false,
+          error: 'Аудиофайл не найден в локальном кэше. Сначала скачайте трек.',
+        };
+      }
+      const effectiveTrack = previewOverride
+        ? applyMetadataRecord(track, {
+            id: track.id,
+            original: {},
+            edited: previewOverride,
+            updatedAt: Date.now(),
+          })
+        : track;
+      const result = await exportTrackWithTags(blob, effectiveTrack);
+      triggerBlobDownload(result.blob, result.filename);
+      if (result.warning) {
+        showToast('Файл скачан (ID3-теги поддерживаются только для MP3)');
+      } else {
+        showToast('Файл MP3 скачан с новыми тегами');
+      }
+      return { tagged: result.tagged, warning: result.warning };
+    },
+    [showToast],
   );
 
   // Likes & Playlists
@@ -1062,9 +1734,59 @@ export function App() {
     [navigate, showToast, t.toastPlaylistDeleted],
   );
 
+  const handleExportPlaylistM3u = useCallback(
+    (pl: Playlist, list: Track[]) => {
+      exportPlaylistM3u(pl, list);
+      showToast(`Экспортирован «${pl.name}.m3u»`);
+    },
+    [showToast],
+  );
+
+  const handleExportPlaylistJson = useCallback(
+    (pl: Playlist, list: Track[]) => {
+      exportPlaylistJson(pl, list);
+      showToast(`Экспортирован «${pl.name}.json»`);
+    },
+    [showToast],
+  );
+
+  const handleImportPlaylistFile = useCallback(
+    async (file: File) => {
+      try {
+        const parsed = await parsePlaylistFile(file);
+        const libraryPool = Array.from(allKnownTracksMap.values());
+        const { trackIds, skipped } = matchPlaylistEntries(parsed.entries, libraryPool);
+        const newPl: Playlist = {
+          id: `pl-${Date.now()}`,
+          name: parsed.name,
+          description: parsed.description,
+          trackIds,
+          coverColor: parsed.coverColor || '#7A6340',
+          createdAt: Date.now(),
+        };
+        setPlaylists((prev) => [...prev, newPl]);
+        navigate('playlist', newPl.id);
+        showToast(
+          skipped > 0
+            ? `Импорт «${parsed.name}»: ${trackIds.length} трек., пропущено: ${skipped}`
+            : `Импорт «${parsed.name}»: ${trackIds.length} трек.`,
+        );
+      } catch {
+        showToast('Не удалось прочитать файл плейлиста (.m3u / .json)');
+      }
+    },
+    [allKnownTracksMap, navigate, showToast],
+  );
+
   const handleUpdateLyrics = useCallback(
     (trackId: string, lrcText: string) => {
       setLyricsOverrides((prev) => ({ ...prev, [trackId]: lrcText }));
+      setLyricsNotFoundIds((prev) => {
+        if (!prev.has(trackId)) return prev;
+        const next = new Set(prev);
+        next.delete(trackId);
+        return next;
+      });
       showToast(t.toastLyricsSaved);
     },
     [showToast, t.toastLyricsSaved],
@@ -1146,7 +1868,7 @@ export function App() {
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden flex flex-col bg-[var(--v-bg)] text-[var(--v-text)] relative"
+      className="h-[100dvh] w-full overflow-hidden flex flex-col bg-[var(--v-bg)] text-[var(--v-text)] relative"
       onDragOver={(e) => {
         e.preventDefault();
         if (!isDraggingFiles) setIsDraggingFiles(true);
@@ -1157,8 +1879,21 @@ export function App() {
       onDrop={(e) => {
         e.preventDefault();
         setIsDraggingFiles(false);
-        const files = Array.from(e.dataTransfer.files);
-        if (files.length > 0) void importFiles(files);
+        const dt = e.dataTransfer;
+        if (window.volnaDesktop?.importPaths && window.volnaDesktop?.getPathForFile) {
+          const paths = Array.from(dt.files)
+            .map((file) => window.volnaDesktop!.getPathForFile!(file))
+            .filter(Boolean);
+          if (paths.length > 0) {
+            void window.volnaDesktop.importPaths(paths).then((res) => {
+              if (res.count === 0) showToast(t.toastSupportedFormats);
+            });
+            return;
+          }
+        }
+        void collectDroppedFiles(dt).then((files) => {
+          if (files.length > 0) void importFiles(files);
+        });
       }}
     >
       <input
@@ -1169,6 +1904,18 @@ export function App() {
         onChange={(e) => {
           const files = Array.from(e.target.files ?? []);
           if (files.length > 0) void importFiles(files);
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
+
+      <input
+        ref={playlistFileInputRef}
+        type="file"
+        accept=".m3u,.m3u8,.json,audio/x-mpegurl,application/json"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleImportPlaylistFile(file);
           e.target.value = '';
         }}
         className="hidden"
@@ -1188,18 +1935,35 @@ export function App() {
             setPendingTrackForPlaylist(null);
             setPlaylistModalOpen(true);
           }}
+          onImportPlaylist={() => playlistFileInputRef.current?.click()}
           onImportFiles={() => fileInputRef.current?.click()}
           isElectron={isElectron}
+          collapsed={sidebarCollapsed}
+          mobileOpen={mobileSidebarOpen}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
         />
 
-        <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[var(--v-bg)]">
+        <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden bg-[var(--v-bg)]">
+          <div className="volna-bg-layer" aria-hidden="true" />
           <header
-            className={`h-14 shrink-0 px-6 border-b border-[var(--v-border)] flex items-center justify-between gap-6 ${
+            className={`relative z-10 h-14 shrink-0 px-2.5 sm:px-5 md:px-6 border-b border-[var(--v-border)] flex items-center justify-between gap-2 sm:gap-4 ${
               isElectron ? 'electron-drag' : ''
             }`}
           >
-            <div className="flex items-center gap-3 flex-1 max-w-lg min-w-0 electron-no-drag">
-              <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-3 flex-1 max-w-lg min-w-0 electron-no-drag">
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.innerWidth < 768) setMobileSidebarOpen((o) => !o);
+                  else setSidebarCollapsed((c) => !c);
+                }}
+                aria-label={sidebarCollapsed ? 'Показать боковую панель' : 'Скрыть боковую панель'}
+                title={sidebarCollapsed ? 'Показать боковую панель' : 'Скрыть боковую панель'}
+                className="w-8 h-8 rounded-md flex items-center justify-center text-[var(--v-text-muted)] hover:text-[var(--v-text)] hover:bg-[var(--v-hover)] shrink-0 transition-colors"
+              >
+                <PanelLeft className="w-4 h-4" />
+              </button>
+              <div className="hidden sm:flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   disabled={historyIdx <= 0}
@@ -1248,13 +2012,16 @@ export function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0 electron-no-drag">
+            <div className="flex items-center gap-1.5 sm:gap-3 shrink-0 electron-no-drag">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="h-9 px-4 rounded-lg border border-[var(--v-border)] bg-[var(--v-active)] hover:bg-[var(--v-track-bg)] text-[var(--v-text)] text-[13px] font-medium whitespace-nowrap transition-colors"
+                aria-label={t.addMusic}
+                title={t.addMusic}
+                className="h-9 px-2.5 sm:px-4 rounded-lg border border-[var(--v-border)] bg-[var(--v-active)] hover:bg-[var(--v-track-bg)] text-[var(--v-text)] text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors"
               >
-                {t.addMusic}
+                <Upload className="w-3.5 h-3.5 sm:hidden" />
+                <span className="hidden sm:inline">{t.addMusic}</span>
               </button>
 
               {isElectron && (
@@ -1288,7 +2055,7 @@ export function App() {
             </div>
           </header>
 
-          <main className="flex-1 overflow-y-auto min-h-0">
+          <main className="relative z-10 flex-1 overflow-y-auto overflow-x-hidden min-h-0 min-w-0">
             {activeView === 'home' && (
               <HomeView
                 t={t}
@@ -1298,10 +2065,12 @@ export function App() {
                 internetWaveError={internetWaveError}
                 waveSource={waveSource}
                 onWaveSourceChange={setWaveSource}
-                onRefreshInternetWave={() => void loadInternetWave(mood)}
+                onRefreshInternetWave={() => void loadInternetWave(mood, undefined, waveFilters)}
                 playlists={playlists}
                 mood={mood}
                 onMoodChange={setMood}
+                waveFilters={waveFilters}
+                onWaveFiltersChange={setWaveFilters}
                 currentTrack={currentTrack}
                 isPlaying={isPlaying}
                 likedIds={likedIds}
@@ -1318,6 +2087,8 @@ export function App() {
                 onDownloadToDisk={handleDownloadToDisk}
                 onAddToPlaylist={handleAddToPlaylist}
                 onDeleteLocalTrack={handleDeleteLocalTrack}
+                onEditTrack={openEditTrack}
+                onBatchEditTracks={openBatchEditTracks}
                 onCreatePlaylistWithTrack={openCreatePlaylistWithTrack}
                 onImportFiles={() => fileInputRef.current?.click()}
               />
@@ -1350,6 +2121,8 @@ export function App() {
                 onDownloadToDisk={handleDownloadToDisk}
                 onAddToPlaylist={handleAddToPlaylist}
                 onDeleteLocalTrack={handleDeleteLocalTrack}
+                onEditTrack={openEditTrack}
+                onBatchEditTracks={openBatchEditTracks}
                 onCreatePlaylistWithTrack={openCreatePlaylistWithTrack}
               />
             )}
@@ -1372,6 +2145,8 @@ export function App() {
                 onDownloadToDisk={handleDownloadToDisk}
                 onAddToPlaylist={handleAddToPlaylist}
                 onDeleteLocalTrack={handleDeleteLocalTrack}
+                onEditTrack={openEditTrack}
+                onBatchEditTracks={openBatchEditTracks}
                 onCreatePlaylistWithTrack={openCreatePlaylistWithTrack}
                 onImportFiles={() => fileInputRef.current?.click()}
               />
@@ -1395,6 +2170,8 @@ export function App() {
                 onDownloadToDisk={handleDownloadToDisk}
                 onAddToPlaylist={handleAddToPlaylist}
                 onDeleteLocalTrack={handleDeleteLocalTrack}
+                onEditTrack={openEditTrack}
+                onBatchEditTracks={openBatchEditTracks}
                 onCreatePlaylistWithTrack={openCreatePlaylistWithTrack}
               />
             )}
@@ -1418,12 +2195,17 @@ export function App() {
                 onDownloadToDisk={handleDownloadToDisk}
                 onAddToPlaylist={handleAddToPlaylist}
                 onRemoveFromPlaylist={handleRemoveFromPlaylist}
+                onEditTrack={openEditTrack}
+                onBatchEditTracks={openBatchEditTracks}
                 onCreatePlaylistWithTrack={openCreatePlaylistWithTrack}
                 onEditPlaylist={(pl) => {
                   setEditingPlaylist(pl);
                   setPlaylistModalOpen(true);
                 }}
                 onDeletePlaylist={handleDeletePlaylist}
+                onExportPlaylistM3u={handleExportPlaylistM3u}
+                onExportPlaylistJson={handleExportPlaylistJson}
+                onImportPlaylist={() => playlistFileInputRef.current?.click()}
               />
             )}
 
@@ -1451,9 +2233,8 @@ export function App() {
                 likedIds={likedIds}
                 cachedIds={cachedIds}
                 cachingIds={cachingIds}
-                isCachingAll={isCachingAll}
                 playlists={playlists}
-                onCacheAll={() => void handleCacheAll()}
+                onOpenDownloadsFolder={() => void handleOpenDownloadsFolder()}
                 onClearCache={() => void handleClearCache()}
                 onPlayTrack={handlePlayTrack}
                 onToggleLike={handleToggleLike}
@@ -1461,6 +2242,8 @@ export function App() {
                 onDownloadToDisk={handleDownloadToDisk}
                 onAddToPlaylist={handleAddToPlaylist}
                 onDeleteLocalTrack={handleDeleteLocalTrack}
+                onEditTrack={openEditTrack}
+                onBatchEditTracks={openBatchEditTracks}
                 onCreatePlaylistWithTrack={openCreatePlaylistWithTrack}
               />
             )}
@@ -1473,6 +2256,7 @@ export function App() {
                 isPlaying={isPlaying}
                 searchingOnline={searchingLyrics}
                 generatingAi={generatingLyrics}
+                lyricsNotFound={currentTrack ? lyricsNotFoundIds.has(currentTrack.id) : false}
                 getPlaybackTime={() => engine.element.currentTime}
                 getFrequencyData={(target) => engine.getFrequencyData(target)}
                 onSeek={(time) => engine.seek(time)}
@@ -1555,6 +2339,14 @@ export function App() {
                 installPrompt={installPrompt}
                 onTriggerPwaInstall={handleTriggerPwaInstall}
                 isElectron={isElectron}
+                minimizeToTray={minimizeToTray}
+                onMinimizeToTrayChange={(val) => {
+                  setMinimizeToTray(val);
+                  void window.volnaDesktop?.setMinimizeToTray?.(val);
+                }}
+                updateInfo={updateInfo}
+                onCheckUpdate={() => void handleCheckUpdate(true)}
+                onDownloadUpdate={() => openExternalUrl(updateInfo.releaseUrl)}
               />
             )}
           </main>
@@ -1620,6 +2412,25 @@ export function App() {
         }}
         onOpenEq={() => navigate(activeView === 'equalizer' ? 'home' : 'equalizer')}
         onToggleQueue={() => setQueueOpen((q) => !q)}
+        onEditCurrentTrack={openEditTrack}
+        sleepTimerMode={sleepTimerMode}
+        sleepRemainingSec={sleepRemainingSec}
+        onSelectSleepTimer={handleSelectSleepTimer}
+      />
+
+      <TrackMetadataEditor
+        open={editorOpen}
+        tracks={editorTracks}
+        metadataMap={metadataMap}
+        playlists={playlists}
+        likedIds={likedIds}
+        currentTrackId={currentTrackId}
+        currentTime={currentTime}
+        onClose={() => setEditorOpen(false)}
+        onSaveSingle={handleSaveSingleMetadata}
+        onSaveBatch={handleSaveBatchMetadata}
+        onResetToOriginal={handleResetTrackMetadata}
+        onExportTagged={handleExportTaggedTrack}
       />
 
       <PlaylistModal
@@ -1640,6 +2451,37 @@ export function App() {
             <Upload className="w-10 h-10 text-[var(--v-accent)] mx-auto mb-3" />
             <p className="text-[20px] font-bold text-[var(--v-text)]">{t.toastDropTitle}</p>
             <p className="mt-1.5 text-[14px] text-[var(--v-text-muted)]">{t.toastDropSubtitle}</p>
+          </div>
+        </div>
+      )}
+
+      {updateInfo.status === 'outdated' && !updateDismissed && (
+        <div
+          role="alert"
+          className="fixed bottom-[98px] left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-xl px-4 py-3 rounded-xl bg-[var(--v-surface-alt)] border border-[#F97316]/60 shadow-2xl flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#F97316] shrink-0" aria-hidden="true" />
+            <p className="text-[13.5px] font-medium text-[var(--v-text)]">
+              Версия не актуальна
+              {updateInfo.latestVersion ? ` — доступно обновление v${updateInfo.latestVersion}` : ''}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
+            <button
+              type="button"
+              onClick={() => openExternalUrl(updateInfo.releaseUrl)}
+              className="h-8 px-3.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-[12.5px] font-semibold transition-colors"
+            >
+              Скачать
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateDismissed(true)}
+              className="h-8 px-3 rounded-lg border border-[var(--v-border)] hover:bg-[var(--v-hover)] text-[var(--v-text-muted)] hover:text-[var(--v-text)] text-[12.5px] font-medium transition-colors"
+            >
+              Позже
+            </button>
           </div>
         </div>
       )}

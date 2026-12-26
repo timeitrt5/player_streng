@@ -48,9 +48,11 @@
   #root {
     height: 100%;
     width: 100%;
+    max-width: 100%;
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overflow-x: hidden;
     background-color: var(--v-bg);
     color: var(--v-text);
     font-family: var(--v-font, var(--font-sans));
@@ -113,6 +115,40 @@
       transparent 70%
     );
   background-size: 36px 36px, 36px 36px, 100% 100%;
+}
+
+/* Global custom/SVG background layer with blur & dim overlay */
+.volna-bg-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+
+:root[data-has-bg-layer="1"] .volna-bg-layer {
+  opacity: 1;
+}
+
+.volna-bg-layer::before {
+  content: "";
+  position: absolute;
+  inset: -28px;
+  background-image: var(--v-bg-layer-image, none);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  filter: blur(var(--v-bg-layer-blur, 0px));
+  transform: scale(1.03);
+}
+
+.volna-bg-layer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: var(--v-bg-layer-dim, rgba(12, 13, 15, 0.55));
 }
 
 /* Global Surface Material modes */
@@ -297,6 +333,12 @@ input[type="range"].eq-slider::-moz-range-thumb {
 
 .v-hover-active:hover {
   background-color: var(--v-active);
+}
+
+/* Lazy layout & paint for offscreen track list rows */
+.volna-track-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 56px;
 }
 
 /* Real-time karaoke lyrics animation */

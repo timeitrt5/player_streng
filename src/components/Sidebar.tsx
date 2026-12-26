@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   FolderPlus,
   HardDriveDownload,
@@ -9,6 +10,8 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  Upload,
+  X,
 } from 'lucide-react';
 import type { TranslationDict } from '../i18n/translations';
 import type { Playlist, ViewId } from '../types/audio';
@@ -22,11 +25,15 @@ interface SidebarProps {
   cachedCount: number;
   onNavigate: (view: ViewId, playlistId?: string) => void;
   onCreatePlaylist: () => void;
+  onImportPlaylist?: () => void;
   onImportFiles: () => void;
   isElectron: boolean;
+  collapsed: boolean;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   t,
   activeView,
   activePlaylistId,
@@ -35,8 +42,12 @@ export function Sidebar({
   cachedCount,
   onNavigate,
   onCreatePlaylist,
+  onImportPlaylist,
   onImportFiles,
   isElectron,
+  collapsed,
+  mobileOpen,
+  onCloseMobile,
 }: SidebarProps) {
   const navItems: {
     id: ViewId;
@@ -62,15 +73,20 @@ export function Sidebar({
     },
   ];
 
-  return (
-    <aside className="w-[248px] shrink-0 bg-[var(--v-surface)] border-r border-[var(--v-border)] flex flex-col select-none">
+  const handleNav = (view: ViewId, playlistId?: string) => {
+    onNavigate(view, playlistId);
+    onCloseMobile();
+  };
+
+  const sidebarContent = (
+    <div className="w-[248px] max-w-[82vw] h-full flex flex-col bg-[var(--v-surface)] border-r border-[var(--v-border)] select-none">
       {/* Brand header — single wordmark */}
       <div
-        className={`h-14 px-5 flex items-center shrink-0 ${isElectron ? 'electron-drag' : ''}`}
+        className={`h-14 px-4 sm:px-5 flex items-center justify-between shrink-0 ${isElectron ? 'electron-drag' : ''}`}
       >
         <button
           type="button"
-          onClick={() => onNavigate('home')}
+          onClick={() => handleNav('home')}
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 electron-no-drag group"
         >
           <svg
@@ -91,6 +107,15 @@ export function Sidebar({
           </svg>
           <span className="text-[19px] font-bold tracking-tight text-[var(--v-text)]">{t.appName}</span>
         </button>
+
+        <button
+          type="button"
+          onClick={onCloseMobile}
+          aria-label="Закрыть меню"
+          className="md:hidden w-8 h-8 rounded-md flex items-center justify-center text-[var(--v-text-muted)] hover:text-[var(--v-text)] hover:bg-[var(--v-hover)] electron-no-drag"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
 
       {/* Primary navigation */}
@@ -102,7 +127,7 @@ export function Sidebar({
             <button
               key={item.id}
               type="button"
-              onClick={() => onNavigate(item.id)}
+              onClick={() => handleNav(item.id)}
               className={`h-10 px-3 rounded-lg flex items-center justify-between text-[14px] font-medium transition-colors whitespace-nowrap ${
                 isActive
                   ? 'bg-[var(--v-active)] text-[var(--v-text)]'
@@ -133,15 +158,28 @@ export function Sidebar({
       {/* Playlists section */}
       <div className="px-5 mb-2 flex items-center justify-between">
         <span className="text-[13px] font-semibold text-[var(--v-text-muted)]">{t.playlists}</span>
-        <button
-          type="button"
-          onClick={onCreatePlaylist}
-          title={t.createPlaylist}
-          aria-label={t.createPlaylist}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--v-text-muted)] hover:text-[var(--v-text)] hover:bg-[var(--v-hover)] transition-colors"
-        >
-          <Plus className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-0.5">
+          {onImportPlaylist && (
+            <button
+              type="button"
+              onClick={onImportPlaylist}
+              title="Импорт плейлиста (.m3u / .json)"
+              aria-label="Импорт плейлиста"
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--v-text-muted)] hover:text-[var(--v-text)] hover:bg-[var(--v-hover)] transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onCreatePlaylist}
+            title={t.createPlaylist}
+            aria-label={t.createPlaylist}
+            className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--v-text-muted)] hover:text-[var(--v-text)] hover:bg-[var(--v-hover)] transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-3 pb-3 flex flex-col gap-0.5 min-h-0">
@@ -160,7 +198,7 @@ export function Sidebar({
               <button
                 key={pl.id}
                 type="button"
-                onClick={() => onNavigate('playlist', pl.id)}
+                onClick={() => handleNav('playlist', pl.id)}
                 className={`h-9 px-3 rounded-lg flex items-center justify-between gap-2 text-[13.5px] transition-colors text-left ${
                   isActive
                     ? 'bg-[var(--v-active)] text-[var(--v-text)] font-medium'
@@ -193,7 +231,7 @@ export function Sidebar({
 
         <button
           type="button"
-          onClick={() => onNavigate('settings')}
+          onClick={() => handleNav('settings')}
           className={`h-9 px-3 rounded-lg flex items-center gap-2.5 text-[13.5px] font-medium transition-colors whitespace-nowrap ${
             activeView === 'settings'
               ? 'bg-[var(--v-active)] text-[var(--v-accent)]'
@@ -204,6 +242,40 @@ export function Sidebar({
           <span className="truncate">{t.navSettings}</span>
         </button>
       </div>
-    </aside>
+    </div>
   );
-}
+
+  return (
+    <>
+      {/* Desktop collapsible sidebar */}
+      <aside
+        aria-hidden={collapsed}
+        className={`hidden md:block shrink-0 overflow-hidden transition-[width] duration-250 ease-out ${
+          collapsed ? 'w-0 pointer-events-none' : 'w-[248px]'
+        }`}
+      >
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile / narrow overlay drawer */}
+      <div
+        className={`md:hidden fixed inset-0 z-40 transition-opacity duration-200 ${
+          mobileOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        aria-hidden={!mobileOpen}
+      >
+        <div
+          className="absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+          onClick={onCloseMobile}
+        />
+        <aside
+          className={`relative z-50 h-full w-fit max-w-[82vw] shadow-2xl transition-transform duration-250 ease-out ${
+            mobileOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          {sidebarContent}
+        </aside>
+      </div>
+    </>
+  );
+});

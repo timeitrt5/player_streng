@@ -10,6 +10,7 @@ import {
   MonitorDown,
   Palette,
   Radio,
+  RefreshCw,
   Server,
 } from 'lucide-react';
 import {
@@ -28,6 +29,7 @@ import type {
   WaveSource,
 } from '../types/audio';
 import { ONLINE_PROVIDER_LIST } from '../utils/onlineMusic';
+import type { UpdateInfo } from '../utils/updateChecker';
 import type { BeforeInstallPromptEvent } from '../vite-env';
 import { SourcesManager } from './SourcesManager';
 import { ThemeEditor } from './ThemeEditor';
@@ -62,6 +64,11 @@ interface SettingsViewProps {
   installPrompt: BeforeInstallPromptEvent | null;
   onTriggerPwaInstall: () => Promise<void>;
   isElectron: boolean;
+  minimizeToTray?: boolean;
+  onMinimizeToTrayChange?: (val: boolean) => void;
+  updateInfo: UpdateInfo;
+  onCheckUpdate: () => void;
+  onDownloadUpdate: () => void;
 }
 
 const BAT_CONTENT = `@echo off
@@ -126,6 +133,11 @@ export function SettingsView({
   installPrompt,
   onTriggerPwaInstall,
   isElectron,
+  minimizeToTray = true,
+  onMinimizeToTrayChange,
+  updateInfo,
+  onCheckUpdate,
+  onDownloadUpdate,
 }: SettingsViewProps) {
   const [openSection, setOpenSection] = useState<SettingsSectionId | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -245,7 +257,7 @@ export function SettingsView({
   ];
 
   return (
-    <div className="max-w-[1040px] mx-auto px-6 lg:px-8 py-7 pb-14">
+    <div className="max-w-[1040px] mx-auto px-3.5 sm:px-6 lg:px-8 py-5 sm:py-7 pb-12 sm:pb-14">
       {/* Header */}
       <div className="pb-6 border-b border-[var(--v-border)]">
         <h1 className="text-[28px] font-bold tracking-tight text-[var(--v-text)]">
@@ -254,8 +266,76 @@ export function SettingsView({
         <p className="mt-1.5 text-[14.5px] text-[var(--v-text-muted)]">{t.settingsSubtitle}</p>
       </div>
 
+      {/* App version & GitHub update checker */}
+      <div className="mt-5 rounded-xl border border-[var(--v-border)] bg-[var(--v-surface)] px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0">
+          <span className="text-[13.5px] font-semibold font-mono tabular-nums text-[var(--v-text)]">
+            Текущая версия: v{updateInfo.currentVersion}
+          </span>
+          <span className="inline-flex items-center gap-2 text-[13px] font-medium">
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                updateInfo.status === 'up-to-date'
+                  ? 'bg-[#22C55E]'
+                  : updateInfo.status === 'outdated'
+                    ? 'bg-[#F97316]'
+                    : 'bg-[var(--v-text-muted)]/60'
+              }`}
+              aria-hidden="true"
+            />
+            <span
+              className={
+                updateInfo.status === 'up-to-date'
+                  ? 'text-[#22C55E]'
+                  : updateInfo.status === 'outdated'
+                    ? 'text-[#F97316]'
+                    : 'text-[var(--v-text-muted)]'
+              }
+            >
+              {updateInfo.status === 'up-to-date'
+                ? 'Актуальная версия'
+                : updateInfo.status === 'outdated'
+                  ? updateInfo.latestVersion
+                    ? `Версия не актуальна (доступна v${updateInfo.latestVersion})`
+                    : 'Версия не актуальна'
+                  : updateInfo.status === 'checking'
+                    ? 'Проверка обновлений…'
+                    : updateInfo.error
+                      ? `Ошибка проверки: ${updateInfo.error}`
+                      : 'Статус не проверен'}
+            </span>
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {updateInfo.status === 'outdated' && (
+            <button
+              type="button"
+              onClick={onDownloadUpdate}
+              className="h-9 px-3.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-[13px] font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>Скачать</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={updateInfo.status === 'checking'}
+            onClick={onCheckUpdate}
+            className="h-9 px-3.5 rounded-lg border border-[var(--v-border)] bg-[var(--v-surface-alt)] hover:bg-[var(--v-hover)] disabled:opacity-50 text-[var(--v-text)] text-[13px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 shrink-0 ${
+                updateInfo.status === 'checking' ? 'animate-spin' : ''
+              }`}
+            />
+            <span>Проверить обновления</span>
+          </button>
+        </div>
+      </div>
+
       {/* Collapsible sub-chapters */}
-      <div className="mt-6 flex flex-col gap-3">
+      <div className="mt-5 flex flex-col gap-3">
         {chapters.map((chapter) => {
           const Icon = chapter.icon;
           const isOpen = openSection === chapter.id;
@@ -457,6 +537,34 @@ export function SettingsView({
                           />
                         </button>
                       </div>
+
+                      {isElectron && onMinimizeToTrayChange && (
+                        <div className="flex items-center justify-between gap-4 pt-3 border-t border-[var(--v-border)]">
+                          <div className="min-w-0">
+                            <p className="text-[14px] font-medium text-[var(--v-text)]">
+                              Сворачивать в трей при закрытии
+                            </p>
+                            <p className="text-[12.5px] text-[var(--v-text-muted)]">
+                              Кнопка закрытия прячет окно в область уведомлений вместо выхода
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={minimizeToTray}
+                            onClick={() => onMinimizeToTrayChange(!minimizeToTray)}
+                            className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                              minimizeToTray ? 'bg-[var(--v-accent)]' : 'bg-[var(--v-track-bg)]'
+                            }`}
+                          >
+                            <span
+                              className={`absolute top-1 left-1 w-4 h-4 rounded-full bg-[var(--v-bg)] transition-transform ${
+                                minimizeToTray ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
